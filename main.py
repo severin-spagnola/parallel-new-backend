@@ -94,7 +94,7 @@ origins = [
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # ---- auth config (unchanged) ----
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
+SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 
@@ -117,7 +117,7 @@ app.add_middleware(
 # Allowed user roles (short-term); can override via env
 ROLE_OPTIONS = [
     r.strip()
-    for r in os.getenv("ROLE_OPTIONS", "Product,Engineering,Design,Data,Ops,Other").split(",")
+    for r in os.getenv("ROLE_OPTIONS").split(",")
     if r.strip()
 ]
 
@@ -630,7 +630,7 @@ async def google_callback(
     attach_invited_org_and_role(db, user)
 
     token_str = create_access_token({"sub": user.id})
-    frontend_app_url = os.getenv("FRONTEND_APP_URL", "https://parallelos.ai/app")
+    frontend_app_url = os.getenv("FRONTEND_APP_URL")
 
     resp = RedirectResponse(url=frontend_app_url)
     set_auth_cookie(resp, token_str)
@@ -782,7 +782,7 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
     db.refresh(user)
 
     return org
-RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS", "")
+RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS")
 ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
 @api_router.get("/me")
