@@ -98,6 +98,25 @@ SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 
+AUTH_COOKIE_NAME = "access_token"
+
+def set_auth_cookie(resp: Response, token: str):
+    resp.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=COOKIE_SECURE,      # True in prod, False in local http
+        samesite="lax",            # you're same-site; "lax" works great
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+    )
+
+def clear_auth_cookie(resp: Response):
+    resp.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+    )
+
 # ---- middleware ----
 app.add_middleware(
     CORSMiddleware,
@@ -110,7 +129,7 @@ app.add_middleware(
 app.add_middleware(
     SessionMiddleware,
     secret_key=SECRET_KEY,   # same key you already use for JWTs
-    same_site="none",        # needed for cross-site Google auth
+    same_site="lax",        # needed for cross-site Google auth
     https_only=True,         # OK in production, see note below for local dev
 )
 
@@ -498,7 +517,7 @@ def register(
     response: Response,
     db: Session = Depends(get_db),
 ):
-    # Optional invite gate
+    # Optional global invite gate (you can phase this out once org invites are fully in)
     if INVITE_CODE:
         if not payload.invite_code or payload.invite_code != INVITE_CODE:
             raise HTTPException(
@@ -527,22 +546,18 @@ def register(
     db.add(user)
     db.add(cred)
     db.commit()
+    db.refresh(user)
 
     # 🔗 attach org/role if there is an invite for this email
     attach_invited_org_and_role(db, user)
 
+    # 🔐 Auto-login after registration
     token = create_access_token({"sub": user.id})
-    resp = JSONResponse(UserOut.model_validate(user).model_dump())
-    resp.set_cookie(
-        key="access_token",
-        value=token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="none",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
+    data = UserOut.model_validate(user).model_dump()
+    resp = JSONResponse(data)
+    set_auth_cookie(resp, token)
     return resp
+
 
 oauth = OAuth()
 
@@ -554,10 +569,12 @@ google = oauth.register(
     client_kwargs={"scope": "openid email profile"},
 )
 
+
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
     redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
     return await google.authorize_redirect(request, redirect_uri)
+
 
 @api_router.get("/auth/google/callback")
 async def google_callback(
@@ -592,6 +609,7 @@ async def google_callback(
         db.add(user)
         db.add(cred)
         db.commit()
+        db.refresh(user)
 
     # 🔗 attach org/role if invited
     attach_invited_org_and_role(db, user)
@@ -602,16 +620,9 @@ async def google_callback(
     frontend_app_url = os.getenv("FRONTEND_APP_URL", "https://parallelos.ai/app")
 
     resp = RedirectResponse(url=frontend_app_url)
-    resp.set_cookie(
-        key="access_token",
-        value=token_str,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="none",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
+    set_auth_cookie(resp, token_str)
     return resp
+
 
 @api_router.post("/auth/login")
 def login(
@@ -629,21 +640,14 @@ def login(
 
     token = create_access_token({"sub": user.id})
     resp = JSONResponse({"ok": True})
-    resp.set_cookie(
-        key="access_token",
-        value=token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="none",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
+    set_auth_cookie(resp, token)
     return resp
+
 
 @api_router.post("/auth/logout")
 def logout():
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie("access_token", path="/")
+    clear_auth_cookie(resp)
     return resp
 
 
