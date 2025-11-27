@@ -77,6 +77,7 @@ logger.setLevel(logging.INFO)
 
 
 # ============================================================
+from starlette.middleware.sessions import SessionMiddleware
 
 app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
@@ -86,10 +87,17 @@ origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
     "https://www.parallelos.ai",
-    "https://app.parallelos.ai", 
+    "https://app.parallelos.ai",
 ]
+
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+# ---- auth config (unchanged) ----
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 1440
+
+# ---- middleware ----
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -98,9 +106,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 1440
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,   # same key you already use for JWTs
+    same_site="none",        # needed for cross-site Google auth
+    https_only=True,         # OK in production, see note below for local dev
+)
 
 # Allowed user roles (short-term); can override via env
 ROLE_OPTIONS = [
@@ -666,16 +677,39 @@ def logout():
 
 # ============================================================
 
-def get_current_user(request: Request, db: Session) -> Optional[UserORM]:
+def get_current_user(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> UserORM:
     token = request.cookies.get("access_token")
     if not token:
-        return None
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         user_id = payload.get("sub")
-        return db.get(UserORM, user_id)
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not authenticated",
+            )
     except JWTError:
-        return None
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
+    user = db.get(UserORM, user_id)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
+    return user
 
 def require_user(request: Request, db: Session) -> UserORM:
     user = get_current_user(request, db)
@@ -749,12 +783,15 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
 
     return org
 
+@api_router.get("/me")
+def read_me(current_user: UserORM = Depends(get_current_user)):
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "name": current_user.name,
+        "role": getattr(current_user, "role", None),
+    }
 
-@api_router.get("/me", response_model=UserOut)
-def me(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    org = get_or_create_org_for_user(db, user)
-    return user_to_dict(user, org=org)
 
 def ensure_room_access(
     db: Session,
@@ -1809,7 +1846,6 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
     summary = completion.choices[0].message.content.strip()
     return {"summary": summary}
-
 
 @app.on_event("startup")
 def on_startup():
