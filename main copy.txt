@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Literal
 
-from fastapi import FastAPI, Request, Response, Depends, HTTPException, status
+from fastapi import FastAPI, Request, Response, Depends, HTTPException, status, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
@@ -78,6 +78,8 @@ logger.setLevel(logging.INFO)
 
 app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
+api_router = APIRouter(prefix="/api")
+
 origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
@@ -94,7 +96,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
+@api_router.on_event("startup")
 def on_startup():
     # Ensure all tables exist (dev shortcut instead of running migrations)
     Base.metadata.create_all(bind=engine)
@@ -295,7 +297,7 @@ def build_system_context(db: Session, room: RoomORM) -> str:
 
 import inspect
 
-@app.get("/org/me", response_model=OrgOut)
+@api_router.get("/org/me", response_model=OrgOut)
 def org_me(request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     org = get_or_create_org_for_user(db, user)
@@ -481,24 +483,30 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 
 from config import INVITE_CODE
 
-@app.post("/auth/register", response_model=UserOut)
-def register(payload: CreateUserRequest, response: Response, db: Session = Depends(get_db)):
+@api_router.post("/auth/register", response_model=UserOut)
+def register(
+    payload: CreateUserRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    # Optional invite gate
     if INVITE_CODE:
         if not payload.invite_code or payload.invite_code != INVITE_CODE:
             raise HTTPException(
                 status_code=400,
                 detail="Invalid invite code.",
             )
-        
+
+    # Unique email
     exists = db.query(UserORM).filter(UserORM.email == payload.email).first()
     if exists:
-        raise HTTPException(400, "Email already registered")
+        raise HTTPException(status_code=400, detail="Email already registered")
 
     user = UserORM(
         id=str(uuid.uuid4()),
         email=payload.email,
-        name=payload.name,
-        role=payload.role,                    # 👈 store role
+        name=payload.name or payload.email.split("@")[0],
+        role=payload.role,
         created_at=datetime.now(timezone.utc),
     )
     cred = UserCredentialORM(
@@ -506,12 +514,14 @@ def register(payload: CreateUserRequest, response: Response, db: Session = Depen
         password_hash=hash_password(payload.password),
         created_at=datetime.now(timezone.utc),
     )
+
     db.add(user)
     db.add(cred)
     db.commit()
 
     token = create_access_token({"sub": user.id})
-    response.set_cookie(
+    resp = JSONResponse(UserOut.model_validate(user).model_dump())
+    resp.set_cookie(
         key="access_token",
         value=token,
         httponly=True,
@@ -520,21 +530,99 @@ def register(payload: CreateUserRequest, response: Response, db: Session = Depen
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
-    return user
+    return resp
 
-@app.post("/auth/login")
-def login(payload: AuthLoginRequest, response: Response, db: Session = Depends(get_db)):
+from authlib.integrations.starlette_client import OAuth
+from fastapi import APIRouter
+
+oauth = OAuth()
+
+google = oauth.register(
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+from starlette.requests import Request as StarletteRequest
+
+@api_router.get("/auth/google/login")
+async def google_login(request: StarletteRequest):
+    redirect_uri = os.getenv(
+        "GOOGLE_REDIRECT_URI",
+        "http://localhost:8000/auth/google/callback",
+    )
+    return await google.authorize_redirect(request, redirect_uri)
+
+@api_router.get("/auth/google/callback")
+async def google_callback(
+    request: StarletteRequest,
+    db: Session = Depends(get_db),
+):
+    token = await google.authorize_access_token(request)
+    userinfo = token.get("userinfo")
+
+    if not userinfo:
+        raise HTTPException(status_code=400, detail="No user info returned by Google")
+
+    email = userinfo["email"]
+    name = userinfo.get("name") or email.split("@")[0]
+
+    # Find or create user
+    user = db.query(UserORM).filter(UserORM.email == email).first()
+    if not user:
+        user = UserORM(
+            id=str(uuid.uuid4()),
+            email=email,
+            name=name,
+            role=None,
+            created_at=datetime.now(timezone.utc),
+        )
+        # random password hash so the row satisfies NOT NULL
+        cred = UserCredentialORM(
+            user_id=user.id,
+            password_hash=hash_password(str(uuid.uuid4())),
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(user)
+        db.add(cred)
+        db.commit()
+
+    token_str = create_access_token({"sub": user.id})
+
+    # After Google login, send to /app (your dashboard shell)
+    frontend_app_url = os.getenv("FRONTEND_APP_URL", "https://parallelos.ai/app")
+
+    resp = RedirectResponse(url=frontend_app_url)
+    resp.set_cookie(
+        key="access_token",
+        value=token_str,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+    )
+    return resp
+
+@api_router.post("/auth/login")
+def login(
+    payload: AuthLoginRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
     user = db.query(UserORM).filter(UserORM.email == payload.email).first()
     if not user:
-        raise HTTPException(401, "Invalid credentials")
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
     cred = db.get(UserCredentialORM, user.id)
     if not cred or not verify_password(payload.password, cred.password_hash):
-        raise HTTPException(401, "Invalid credentials")
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
     token = create_access_token({"sub": user.id})
-    response = JSONResponse({"ok": True})
-    response.set_cookie(
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
         key="access_token",
         value=token,
         httponly=True,
@@ -543,14 +631,14 @@ def login(payload: AuthLoginRequest, response: Response, db: Session = Depends(g
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
-    return response
+    return resp
 
-@app.post("/auth/logout")
-def logout(response: Response):
-    # Just clear the cookie; frontend will reload
+@api_router.post("/auth/logout")
+def logout():
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("access_token", path="/")
     return resp
+
 
 # ============================================================
 
@@ -670,7 +758,7 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
     return org
 
 
-@app.get("/me", response_model=UserOut)
+@api_router.get("/me", response_model=UserOut)
 def me(request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
     org = get_or_create_org_for_user(db, user)
@@ -724,7 +812,7 @@ def ensure_room_access(
     return room
 
 
-@app.post("/rooms", response_model=CreateRoomResponse)
+@api_router.post("/rooms", response_model=CreateRoomResponse)
 def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
     org = get_or_create_org_for_user(db, user)
@@ -741,7 +829,7 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
 
     return CreateRoomResponse(room_id=room.id, room_name=room.name)
 
-@app.get("/rooms/{room_id}", response_model=RoomResponse)
+@api_router.get("/rooms/{room_id}", response_model=RoomResponse)
 def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
@@ -755,7 +843,7 @@ CANONICAL_ROOMS = {
     "product": "Product Room",
 }
 
-@app.get("/team/activity")
+@api_router.get("/team/activity")
 def get_team_activity(request: Request, db: Session = Depends(get_db)):
     """
     Return same-team members plus their last visible activity.
@@ -843,7 +931,7 @@ def get_or_create_team_room_for_org(db: Session, org: OrganizationORM) -> RoomOR
     db.refresh(room)
     return room
 
-@app.get("/rooms/team/team", response_model=RoomResponse)
+@api_router.get("/rooms/team/team", response_model=RoomResponse)
 def get_team_room(
     request: Request,
     db: Session = Depends(get_db),
@@ -863,7 +951,7 @@ def get_team_room(
     # 5) Return the standard room response
     return room_to_response(db, room)
 
-@app.get("/rooms/team/{team_label}")
+@api_router.get("/rooms/team/{team_label}")
 def get_or_create_team_room(
     team_label: str,
     request: Request,
@@ -917,7 +1005,7 @@ def get_or_create_team_room(
 
     return {"room_id": room.id, "room_name": room.name}
 
-@app.get("/health")
+@api_router.get("/health")
 def health():
     return {"status": "ok"}
 
@@ -949,7 +1037,7 @@ def publish_event(payload: Dict):
             pass
 
 
-@app.get("/events")
+@api_router.get("/events")
 async def events(room_id: Optional[str] = None, user_id: Optional[str] = None):
     """
     SSE stream filtered by room
@@ -977,7 +1065,7 @@ def publish_error(room_id: str, message: str, meta: Optional[Dict] = None):
         "ts": datetime.now(timezone.utc).isoformat(),
     })
 
-@app.get("/users/{user_id}/inbox", response_model=List[InboxTaskOut])
+@api_router.get("/users/{user_id}/inbox", response_model=List[InboxTaskOut])
 def list_inbox(user_id: str, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
@@ -992,7 +1080,7 @@ def list_inbox(user_id: str, request: Request, db: Session = Depends(get_db)):
     )
     return tasks
 
-@app.post("/users/{user_id}/inbox", response_model=InboxTaskOut)
+@api_router.post("/users/{user_id}/inbox", response_model=InboxTaskOut)
 def add_inbox(user_id: str, payload: InboxCreateRequest, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
     if me.id != user_id:
@@ -1015,7 +1103,7 @@ def add_inbox(user_id: str, payload: InboxCreateRequest, request: Request, db: S
     return task
 
 
-@app.patch("/users/{user_id}/inbox/{task_id}", response_model=InboxTaskOut)
+@api_router.patch("/users/{user_id}/inbox/{task_id}", response_model=InboxTaskOut)
 def update_inbox(user_id: str, task_id: str, payload: InboxUpdateRequest, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
     if me.id != user_id:
@@ -1033,7 +1121,7 @@ def update_inbox(user_id: str, task_id: str, payload: InboxUpdateRequest, reques
     db.refresh(task)
     return task
 
-@app.get("/users/{user_id}/notifications", response_model=List[NotificationOut])
+@api_router.get("/users/{user_id}/notifications", response_model=List[NotificationOut])
 def list_notifications(user_id: str, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
@@ -1048,7 +1136,7 @@ def list_notifications(user_id: str, request: Request, db: Session = Depends(get
     )
     return notifs
 
-@app.post("/users/{user_id}/notifications", response_model=NotificationOut)
+@api_router.post("/users/{user_id}/notifications", response_model=NotificationOut)
 def create_notification(user_id: str, payload: NotificationCreate, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
@@ -1070,7 +1158,7 @@ def create_notification(user_id: str, payload: NotificationCreate, request: Requ
 # -----------------------------
 # GitHub IDE Mock Endpoints
 # -----------------------------
-@app.get("/api/github/status")
+@api_router.get("/api/github/status")
 def github_status():
     return {
         "connected": False,
@@ -1079,7 +1167,7 @@ def github_status():
         "repo_url": None,
     }
 
-@app.get("/api/github/repo/files")
+@api_router.get("/api/github/repo/files")
 def github_list_files(path: str = "", request: Request = None):
     require_user(request, SessionLocal())
     path = path.strip()
@@ -1090,7 +1178,7 @@ def github_list_files(path: str = "", request: Request = None):
         files = [f for f in GITHUB_MOCK_FILES if f["path"].startswith(path)]
     return {"files": files}
 
-@app.get("/api/github/repo/file")
+@api_router.get("/api/github/repo/file")
 def github_get_file(path: str, request: Request = None):
     require_user(request, SessionLocal())
     content = GITHUB_MOCK_CONTENT.get(path, f"# {path}\n\nMock file. Connect GitHub for real content.\n")
@@ -1099,7 +1187,7 @@ def github_get_file(path: str, request: Request = None):
 # -----------------------------
 # Team / Tasks management
 # -----------------------------
-@app.get("/team")
+@api_router.get("/team")
 def get_team(request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     users = db.query(UserORM).all()
@@ -1113,7 +1201,7 @@ def get_team(request: Request, db: Session = Depends(get_db)):
         })
     return {"members": members}
 
-@app.patch("/users/{user_id}/role", response_model=UserOut)
+@api_router.patch("/users/{user_id}/role", response_model=UserOut)
 def update_user_role(user_id: str, payload: RoleUpdate, request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     user = db.get(UserORM, user_id)
@@ -1127,13 +1215,13 @@ def update_user_role(user_id: str, payload: RoleUpdate, request: Request, db: Se
     db.refresh(user)
     return user
 
-@app.get("/tasks", response_model=List[TaskOut])
+@api_router.get("/tasks", response_model=List[TaskOut])
 def list_tasks(request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     tasks = db.query(TaskORM).order_by(TaskORM.created_at.desc()).all()
     return tasks
 
-@app.post("/tasks", response_model=TaskOut)
+@api_router.post("/tasks", response_model=TaskOut)
 def create_task(payload: TaskIn, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
     task = TaskORM(
@@ -1163,7 +1251,7 @@ def create_task(payload: TaskIn, request: Request, db: Session = Depends(get_db)
     db.commit()
     return task
 
-@app.patch("/tasks/{task_id}", response_model=TaskOut)
+@api_router.patch("/tasks/{task_id}", response_model=TaskOut)
 def update_task(task_id: str, payload: TaskUpdate, request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     task = db.get(TaskORM, task_id)
@@ -1518,7 +1606,7 @@ def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
     db.refresh(agent)
     return agent
 
-@app.post("/rooms/{room_id}/ask", response_model=RoomResponse)
+@api_router.post("/rooms/{room_id}/ask", response_model=RoomResponse)
 def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
@@ -1606,7 +1694,7 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
 # Room logic
 # ============================================================
 
-@app.get("/rooms/{room_id}/memory")
+@api_router.get("/rooms/{room_id}/memory")
 def get_memory(room_id: str, request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
     room = db.get(RoomORM, room_id)
@@ -1628,7 +1716,7 @@ def get_memory(room_id: str, request: Request, db: Session = Depends(get_db)):
         "count": len(notes),
     }
 
-@app.post("/rooms/{room_id}/memory/query")
+@api_router.post("/rooms/{room_id}/memory/query")
 def query_memory(
     room_id: str,
     payload: MemoryQueryRequest,
@@ -1679,3 +1767,53 @@ Memory Context:
     db.commit()
 
     return {"answer": answer}
+
+# -----------------------------
+# Daily Brief (MVP)
+# -----------------------------
+from textwrap import dedent
+
+@api_router.get("/daily-brief")
+def daily_brief(request: Request, db: Session = Depends(get_db)):
+    user = require_user(request, db)
+
+    # Grab the last N messages for this user across rooms (very simple)
+    recent_messages = (
+        db.query(MessageORM)
+        .filter(MessageORM.sender_id == user.id)
+        .order_by(MessageORM.created_at.desc())
+        .limit(30)
+        .all()
+    )
+
+    # Build a tiny text context
+    lines = []
+    for m in reversed(recent_messages):
+        ts = m.created_at.isoformat() if m.created_at else ""
+        lines.append(f"[{ts}] ({m.room_id}) {m.content}")
+    context_blob = "\n".join(lines) or "No recent activity."
+
+    prompt = dedent(
+        f"""
+        You are an assistant summarizing this user's recent Parallel activity.
+
+        Recent messages (newest last):
+        {context_blob}
+
+        Write a concise daily brief with:
+        - 3–5 bullet points about what they worked on
+        - 1–3 suggested follow-ups or next steps
+        """
+    ).strip()
+
+    # Use your configured OpenAI client/model
+    completion = openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": "You summarize daily work activity."},
+            {"role": "user", "content": prompt},
+        ],
+    )
+
+    summary = completion.choices[0].message.content.strip()
+    return {"summary": summary}
