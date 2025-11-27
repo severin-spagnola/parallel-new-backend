@@ -78,6 +78,8 @@ logger.setLevel(logging.INFO)
 
 app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
+api_router = APIRouter(prefix="/api")
+
 origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
@@ -94,7 +96,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
+@api_router.on_event("startup")
 def on_startup():
     # Ensure all tables exist (dev shortcut instead of running migrations)
     Base.metadata.create_all(bind=engine)
@@ -295,7 +297,7 @@ def build_system_context(db: Session, room: RoomORM) -> str:
 
 import inspect
 
-@app.get("/org/me", response_model=OrgOut)
+@api_router.get("/org/me", response_model=OrgOut)
 def org_me(request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     org = get_or_create_org_for_user(db, user)
@@ -481,7 +483,7 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 
 from config import INVITE_CODE
 
-@app.post("/auth/register", response_model=UserOut)
+@api_router.post("/auth/register", response_model=UserOut)
 def register(
     payload: CreateUserRequest,
     response: Response,
@@ -545,7 +547,7 @@ google = oauth.register(
 
 from starlette.requests import Request as StarletteRequest
 
-@app.get("/auth/google/login")
+@api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
     redirect_uri = os.getenv(
         "GOOGLE_REDIRECT_URI",
@@ -553,7 +555,7 @@ async def google_login(request: StarletteRequest):
     )
     return await google.authorize_redirect(request, redirect_uri)
 
-@app.get("/auth/google/callback")
+@api_router.get("/auth/google/callback")
 async def google_callback(
     request: StarletteRequest,
     db: Session = Depends(get_db),
@@ -604,7 +606,7 @@ async def google_callback(
     )
     return resp
 
-@app.post("/auth/login")
+@api_router.post("/auth/login")
 def login(
     payload: AuthLoginRequest,
     response: Response,
@@ -631,7 +633,7 @@ def login(
     )
     return resp
 
-@app.post("/auth/logout")
+@api_router.post("/auth/logout")
 def logout():
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("access_token", path="/")
@@ -756,7 +758,7 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
     return org
 
 
-@app.get("/me", response_model=UserOut)
+@api_router.get("/me", response_model=UserOut)
 def me(request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
     org = get_or_create_org_for_user(db, user)
@@ -810,7 +812,7 @@ def ensure_room_access(
     return room
 
 
-@app.post("/rooms", response_model=CreateRoomResponse)
+@api_router.post("/rooms", response_model=CreateRoomResponse)
 def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
     org = get_or_create_org_for_user(db, user)
@@ -827,7 +829,7 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
 
     return CreateRoomResponse(room_id=room.id, room_name=room.name)
 
-@app.get("/rooms/{room_id}", response_model=RoomResponse)
+@api_router.get("/rooms/{room_id}", response_model=RoomResponse)
 def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
@@ -841,7 +843,7 @@ CANONICAL_ROOMS = {
     "product": "Product Room",
 }
 
-@app.get("/team/activity")
+@api_router.get("/team/activity")
 def get_team_activity(request: Request, db: Session = Depends(get_db)):
     """
     Return same-team members plus their last visible activity.
@@ -929,7 +931,7 @@ def get_or_create_team_room_for_org(db: Session, org: OrganizationORM) -> RoomOR
     db.refresh(room)
     return room
 
-@app.get("/rooms/team/team", response_model=RoomResponse)
+@api_router.get("/rooms/team/team", response_model=RoomResponse)
 def get_team_room(
     request: Request,
     db: Session = Depends(get_db),
@@ -949,7 +951,7 @@ def get_team_room(
     # 5) Return the standard room response
     return room_to_response(db, room)
 
-@app.get("/rooms/team/{team_label}")
+@api_router.get("/rooms/team/{team_label}")
 def get_or_create_team_room(
     team_label: str,
     request: Request,
@@ -1003,7 +1005,7 @@ def get_or_create_team_room(
 
     return {"room_id": room.id, "room_name": room.name}
 
-@app.get("/health")
+@api_router.get("/health")
 def health():
     return {"status": "ok"}
 
@@ -1035,7 +1037,7 @@ def publish_event(payload: Dict):
             pass
 
 
-@app.get("/events")
+@api_router.get("/events")
 async def events(room_id: Optional[str] = None, user_id: Optional[str] = None):
     """
     SSE stream filtered by room
@@ -1063,7 +1065,7 @@ def publish_error(room_id: str, message: str, meta: Optional[Dict] = None):
         "ts": datetime.now(timezone.utc).isoformat(),
     })
 
-@app.get("/users/{user_id}/inbox", response_model=List[InboxTaskOut])
+@api_router.get("/users/{user_id}/inbox", response_model=List[InboxTaskOut])
 def list_inbox(user_id: str, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
@@ -1078,7 +1080,7 @@ def list_inbox(user_id: str, request: Request, db: Session = Depends(get_db)):
     )
     return tasks
 
-@app.post("/users/{user_id}/inbox", response_model=InboxTaskOut)
+@api_router.post("/users/{user_id}/inbox", response_model=InboxTaskOut)
 def add_inbox(user_id: str, payload: InboxCreateRequest, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
     if me.id != user_id:
@@ -1101,7 +1103,7 @@ def add_inbox(user_id: str, payload: InboxCreateRequest, request: Request, db: S
     return task
 
 
-@app.patch("/users/{user_id}/inbox/{task_id}", response_model=InboxTaskOut)
+@api_router.patch("/users/{user_id}/inbox/{task_id}", response_model=InboxTaskOut)
 def update_inbox(user_id: str, task_id: str, payload: InboxUpdateRequest, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
     if me.id != user_id:
@@ -1119,7 +1121,7 @@ def update_inbox(user_id: str, task_id: str, payload: InboxUpdateRequest, reques
     db.refresh(task)
     return task
 
-@app.get("/users/{user_id}/notifications", response_model=List[NotificationOut])
+@api_router.get("/users/{user_id}/notifications", response_model=List[NotificationOut])
 def list_notifications(user_id: str, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
@@ -1134,7 +1136,7 @@ def list_notifications(user_id: str, request: Request, db: Session = Depends(get
     )
     return notifs
 
-@app.post("/users/{user_id}/notifications", response_model=NotificationOut)
+@api_router.post("/users/{user_id}/notifications", response_model=NotificationOut)
 def create_notification(user_id: str, payload: NotificationCreate, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
@@ -1156,7 +1158,7 @@ def create_notification(user_id: str, payload: NotificationCreate, request: Requ
 # -----------------------------
 # GitHub IDE Mock Endpoints
 # -----------------------------
-@app.get("/api/github/status")
+@api_router.get("/api/github/status")
 def github_status():
     return {
         "connected": False,
@@ -1165,7 +1167,7 @@ def github_status():
         "repo_url": None,
     }
 
-@app.get("/api/github/repo/files")
+@api_router.get("/api/github/repo/files")
 def github_list_files(path: str = "", request: Request = None):
     require_user(request, SessionLocal())
     path = path.strip()
@@ -1176,7 +1178,7 @@ def github_list_files(path: str = "", request: Request = None):
         files = [f for f in GITHUB_MOCK_FILES if f["path"].startswith(path)]
     return {"files": files}
 
-@app.get("/api/github/repo/file")
+@api_router.get("/api/github/repo/file")
 def github_get_file(path: str, request: Request = None):
     require_user(request, SessionLocal())
     content = GITHUB_MOCK_CONTENT.get(path, f"# {path}\n\nMock file. Connect GitHub for real content.\n")
@@ -1185,7 +1187,7 @@ def github_get_file(path: str, request: Request = None):
 # -----------------------------
 # Team / Tasks management
 # -----------------------------
-@app.get("/team")
+@api_router.get("/team")
 def get_team(request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     users = db.query(UserORM).all()
@@ -1199,7 +1201,7 @@ def get_team(request: Request, db: Session = Depends(get_db)):
         })
     return {"members": members}
 
-@app.patch("/users/{user_id}/role", response_model=UserOut)
+@api_router.patch("/users/{user_id}/role", response_model=UserOut)
 def update_user_role(user_id: str, payload: RoleUpdate, request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     user = db.get(UserORM, user_id)
@@ -1213,13 +1215,13 @@ def update_user_role(user_id: str, payload: RoleUpdate, request: Request, db: Se
     db.refresh(user)
     return user
 
-@app.get("/tasks", response_model=List[TaskOut])
+@api_router.get("/tasks", response_model=List[TaskOut])
 def list_tasks(request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     tasks = db.query(TaskORM).order_by(TaskORM.created_at.desc()).all()
     return tasks
 
-@app.post("/tasks", response_model=TaskOut)
+@api_router.post("/tasks", response_model=TaskOut)
 def create_task(payload: TaskIn, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
     task = TaskORM(
@@ -1249,7 +1251,7 @@ def create_task(payload: TaskIn, request: Request, db: Session = Depends(get_db)
     db.commit()
     return task
 
-@app.patch("/tasks/{task_id}", response_model=TaskOut)
+@api_router.patch("/tasks/{task_id}", response_model=TaskOut)
 def update_task(task_id: str, payload: TaskUpdate, request: Request, db: Session = Depends(get_db)):
     require_user(request, db)
     task = db.get(TaskORM, task_id)
@@ -1604,7 +1606,7 @@ def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
     db.refresh(agent)
     return agent
 
-@app.post("/rooms/{room_id}/ask", response_model=RoomResponse)
+@api_router.post("/rooms/{room_id}/ask", response_model=RoomResponse)
 def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
@@ -1692,7 +1694,7 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
 # Room logic
 # ============================================================
 
-@app.get("/rooms/{room_id}/memory")
+@api_router.get("/rooms/{room_id}/memory")
 def get_memory(room_id: str, request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
     room = db.get(RoomORM, room_id)
@@ -1714,7 +1716,7 @@ def get_memory(room_id: str, request: Request, db: Session = Depends(get_db)):
         "count": len(notes),
     }
 
-@app.post("/rooms/{room_id}/memory/query")
+@api_router.post("/rooms/{room_id}/memory/query")
 def query_memory(
     room_id: str,
     payload: MemoryQueryRequest,
@@ -1771,7 +1773,7 @@ Memory Context:
 # -----------------------------
 from textwrap import dedent
 
-@app.get("/daily-brief")
+@api_router.get("/daily-brief")
 def daily_brief(request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
 
