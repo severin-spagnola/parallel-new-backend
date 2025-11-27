@@ -586,13 +586,16 @@ def login(payload: AuthLoginRequest, db: Session = Depends(get_db)):
 @api_router.post("/auth/logout")
 def logout():
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie("access_token", path="/")
+    clear_auth_cookie(resp)
     return resp
 
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
-    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
+    # builds https://parallelos.ai/api/auth/google/callback in prod,
+    # http://localhost:8000/api/auth/google/callback in dev, etc.
+    redirect_uri = str(request.url_for("google_callback"))
     return await google.authorize_redirect(request, redirect_uri)
+
 
 @api_router.get("/auth/google/callback")
 async def google_callback(
