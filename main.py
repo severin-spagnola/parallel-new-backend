@@ -11,6 +11,8 @@ from jose import jwt, JWTError
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+from authlib.integrations.starlette_client import OAuth
+from starlette.requests import Request as StarletteRequest
 
 from database import SessionLocal, Base, engine
 from models import (
@@ -80,8 +82,6 @@ app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
 api_router = APIRouter(prefix="/api")
 
-app.include_router(api_router)
-
 origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
@@ -97,11 +97,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-@api_router.on_event("startup")
-def on_startup():
-    # Ensure all tables exist (dev shortcut instead of running migrations)
-    Base.metadata.create_all(bind=engine)
 
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
 ALGORITHM = "HS256"
@@ -534,9 +529,6 @@ def register(
     )
     return resp
 
-from authlib.integrations.starlette_client import OAuth
-from fastapi import APIRouter
-
 oauth = OAuth()
 
 google = oauth.register(
@@ -546,8 +538,6 @@ google = oauth.register(
     server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
     client_kwargs={"scope": "openid email profile"},
 )
-
-from starlette.requests import Request as StarletteRequest
 
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
@@ -1160,7 +1150,7 @@ def create_notification(user_id: str, payload: NotificationCreate, request: Requ
 # -----------------------------
 # GitHub IDE Mock Endpoints
 # -----------------------------
-@api_router.get("/api/github/status")
+@api_router.get("/github/status")
 def github_status():
     return {
         "connected": False,
@@ -1169,7 +1159,7 @@ def github_status():
         "repo_url": None,
     }
 
-@api_router.get("/api/github/repo/files")
+@api_router.get("/github/repo/files")
 def github_list_files(path: str = "", request: Request = None):
     require_user(request, SessionLocal())
     path = path.strip()
@@ -1180,7 +1170,7 @@ def github_list_files(path: str = "", request: Request = None):
         files = [f for f in GITHUB_MOCK_FILES if f["path"].startswith(path)]
     return {"files": files}
 
-@api_router.get("/api/github/repo/file")
+@api_router.get("/github/repo/file")
 def github_get_file(path: str, request: Request = None):
     require_user(request, SessionLocal())
     content = GITHUB_MOCK_CONTENT.get(path, f"# {path}\n\nMock file. Connect GitHub for real content.\n")
@@ -1819,3 +1809,10 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
     summary = completion.choices[0].message.content.strip()
     return {"summary": summary}
+
+
+@app.on_event("startup")
+def on_startup():
+    Base.metadata.create_all(bind=engine)
+
+app.include_router(api_router)
