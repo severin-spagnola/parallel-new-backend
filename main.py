@@ -30,7 +30,8 @@ from models import (
 from models import (
     CreateUserRequest, AuthLoginRequest, InboxCreateRequest, NotificationOut,
     RoleUpdate, TaskIn, TaskOut, TaskUpdate, CreateRoomRequest, CreateRoomResponse,
-    MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut
+    MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut, ActivateRequest,
+    OrgInvite
 )
 
 from openai import OpenAI
@@ -527,6 +528,9 @@ def register(
     db.add(cred)
     db.commit()
 
+    # 🔗 attach org/role if there is an invite for this email
+    attach_invited_org_and_role(db, user)
+
     token = create_access_token({"sub": user.id})
     resp = JSONResponse(UserOut.model_validate(user).model_dump())
     resp.set_cookie(
@@ -534,7 +538,7 @@ def register(
         value=token,
         httponly=True,
         secure=COOKIE_SECURE,
-        samesite="lax",
+        samesite="none",
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
@@ -552,10 +556,7 @@ google = oauth.register(
 
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
-    redirect_uri = os.getenv(
-        "GOOGLE_REDIRECT_URI",
-        "http://localhost:8000/auth/google/callback",
-    )
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
     return await google.authorize_redirect(request, redirect_uri)
 
 @api_router.get("/auth/google/callback")
@@ -592,6 +593,9 @@ async def google_callback(
         db.add(cred)
         db.commit()
 
+    # 🔗 attach org/role if invited
+    attach_invited_org_and_role(db, user)
+
     token_str = create_access_token({"sub": user.id})
 
     # After Google login, send to /app (your dashboard shell)
@@ -603,7 +607,7 @@ async def google_callback(
         value=token_str,
         httponly=True,
         secure=COOKIE_SECURE,
-        samesite="lax",
+        samesite="none",
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
@@ -630,7 +634,7 @@ def login(
         value=token,
         httponly=True,
         secure=COOKIE_SECURE,
-        samesite="lax",
+        samesite="none",
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
@@ -782,16 +786,120 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
     db.refresh(user)
 
     return org
+RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS", "")
+ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
 @api_router.get("/me")
 def read_me(current_user: UserORM = Depends(get_current_user)):
+    role = getattr(current_user, "role", None)
+
+    email_lower = (current_user.email or "").lower()
+    is_admin = email_lower in ADMIN_EMAILS
+
+    # Only need an invite if:
+    # - we actually configured one, AND
+    # - user has no role yet, AND
+    # - they are not an admin
+    needs_invite = bool(INVITE_CODE) and (role is None) and not is_admin
+
     return {
         "id": current_user.id,
         "email": current_user.email,
         "name": current_user.name,
-        "role": getattr(current_user, "role", None),
+        "role": role,
+        "is_admin": is_admin,
+        "needs_invite": needs_invite,
     }
 
+@api_router.post("/activate", response_model=UserOut)
+def activate_account(
+    payload: ActivateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_current_user(request, db)
+
+    email_lower = (user.email or "").lower()
+    is_admin = email_lower in ADMIN_EMAILS
+
+    # Admins can activate without a code
+    if INVITE_CODE and not is_admin:
+        if not payload.invite_code or payload.invite_code != INVITE_CODE:
+            raise HTTPException(status_code=400, detail="Invalid invite code")
+
+    # Minimal "activation": set their role if provided.
+    if payload.role:
+        if ROLE_OPTIONS and payload.role not in ROLE_OPTIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Role must be one of: {', '.join(ROLE_OPTIONS)}",
+            )
+        user.role = payload.role
+
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+class CreateOrgInviteRequest(BaseModel):
+    email: str
+    role: Optional[str] = None
+
+@api_router.post("/org/invites", response_model=dict)
+def create_org_invite(
+    payload: CreateOrgInviteRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    me = require_current_user(request, db)
+    org = get_or_create_org_for_user(db, me)
+
+    # (Later: check me is org.owner_user_id or has admin role.)
+
+    email_norm = payload.email.strip().lower()
+
+    invite = OrgInvite(
+        id=str(uuid.uuid4()),
+        org_id=org.id,
+        email=email_norm,
+        role=payload.role,
+        invited_by_user_id=me.id,
+    )
+    db.add(invite)
+    db.commit()
+    db.refresh(invite)
+
+    # For now we don't send email – we just rely on "sign up with this email"
+    return {"ok": True}
+
+def attach_invited_org_and_role(db: Session, user: UserORM):
+    email_norm = (user.email or "").strip().lower()
+    if not email_norm:
+        return
+
+    invite = (
+        db.query(OrgInvite)
+        .filter(OrgInvite.email == email_norm, OrgInvite.accepted_at.is_(None))
+        .order_by(OrgInvite.created_at.desc())
+        .first()
+    )
+    if not invite:
+        return
+
+    # Attach user to org if they don't have one yet
+    if getattr(user, "org_id", None) is None:
+        user.org_id = invite.org_id
+
+    # Set role if not already set and invite has a role
+    if not getattr(user, "role", None) and invite.role:
+        user.role = invite.role
+
+    invite.accepted_at = datetime.now(timezone.utc)
+
+    db.add(user)
+    db.add(invite)
+    db.commit()
+    db.refresh(user)
 
 def ensure_room_access(
     db: Session,

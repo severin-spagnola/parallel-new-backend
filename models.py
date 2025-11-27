@@ -356,3 +356,24 @@ class NotificationOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+class ActivateRequest(BaseModel):
+    invite_code: str
+    role: Optional[str] = None  # optional – lets them pick Product/Eng/etc.
+
+# in models.py
+
+class OrgInvite(Base):
+    __tablename__ = "org_invites"
+
+    id = Column(String, primary_key=True)
+    org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+    email = Column(String, nullable=False, index=True)
+    role = Column(String, nullable=True)
+    invited_by_user_id = Column(String, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=datetime.now(timezone.utc))
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
+
+class CreateOrgInviteRequest(BaseModel):
+    email: str
+    role: Optional[str] = None
