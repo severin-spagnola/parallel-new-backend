@@ -623,6 +623,12 @@ async def google_callback(
     set_auth_cookie(resp, token_str)
     return resp
 
+@api_router.get("/debug/google")
+def debug_google():
+    import os
+    return {
+        "GOOGLE_REDIRECT_URI": os.getenv("GOOGLE_REDIRECT_URI"),
+    }
 
 @api_router.post("/auth/login")
 def login(
