@@ -482,23 +482,29 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 from config import INVITE_CODE
 
 @app.post("/auth/register", response_model=UserOut)
-def register(payload: CreateUserRequest, response: Response, db: Session = Depends(get_db)):
+def register(
+    payload: CreateUserRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    # Optional invite gate
     if INVITE_CODE:
         if not payload.invite_code or payload.invite_code != INVITE_CODE:
             raise HTTPException(
                 status_code=400,
                 detail="Invalid invite code.",
             )
-        
+
+    # Unique email
     exists = db.query(UserORM).filter(UserORM.email == payload.email).first()
     if exists:
-        raise HTTPException(400, "Email already registered")
+        raise HTTPException(status_code=400, detail="Email already registered")
 
     user = UserORM(
         id=str(uuid.uuid4()),
         email=payload.email,
-        name=payload.name,
-        role=payload.role,                    # 👈 store role
+        name=payload.name or payload.email.split("@")[0],
+        role=payload.role,
         created_at=datetime.now(timezone.utc),
     )
     cred = UserCredentialORM(
@@ -506,12 +512,14 @@ def register(payload: CreateUserRequest, response: Response, db: Session = Depen
         password_hash=hash_password(payload.password),
         created_at=datetime.now(timezone.utc),
     )
+
     db.add(user)
     db.add(cred)
     db.commit()
 
     token = create_access_token({"sub": user.id})
-    response.set_cookie(
+    resp = JSONResponse(UserOut.model_validate(user).model_dump())
+    resp.set_cookie(
         key="access_token",
         value=token,
         httponly=True,
@@ -520,21 +528,99 @@ def register(payload: CreateUserRequest, response: Response, db: Session = Depen
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
-    return user
+    return resp
+
+from authlib.integrations.starlette_client import OAuth
+from fastapi import APIRouter
+
+oauth = OAuth()
+
+google = oauth.register(
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+from starlette.requests import Request as StarletteRequest
+
+@app.get("/auth/google/login")
+async def google_login(request: StarletteRequest):
+    redirect_uri = os.getenv(
+        "GOOGLE_REDIRECT_URI",
+        "http://localhost:8000/auth/google/callback",
+    )
+    return await google.authorize_redirect(request, redirect_uri)
+
+@app.get("/auth/google/callback")
+async def google_callback(
+    request: StarletteRequest,
+    db: Session = Depends(get_db),
+):
+    token = await google.authorize_access_token(request)
+    userinfo = token.get("userinfo")
+
+    if not userinfo:
+        raise HTTPException(status_code=400, detail="No user info returned by Google")
+
+    email = userinfo["email"]
+    name = userinfo.get("name") or email.split("@")[0]
+
+    # Find or create user
+    user = db.query(UserORM).filter(UserORM.email == email).first()
+    if not user:
+        user = UserORM(
+            id=str(uuid.uuid4()),
+            email=email,
+            name=name,
+            role=None,
+            created_at=datetime.now(timezone.utc),
+        )
+        # random password hash so the row satisfies NOT NULL
+        cred = UserCredentialORM(
+            user_id=user.id,
+            password_hash=hash_password(str(uuid.uuid4())),
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(user)
+        db.add(cred)
+        db.commit()
+
+    token_str = create_access_token({"sub": user.id})
+
+    # After Google login, send to /app (your dashboard shell)
+    frontend_app_url = os.getenv("FRONTEND_APP_URL", "https://parallelos.ai/app")
+
+    resp = RedirectResponse(url=frontend_app_url)
+    resp.set_cookie(
+        key="access_token",
+        value=token_str,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+    )
+    return resp
 
 @app.post("/auth/login")
-def login(payload: AuthLoginRequest, response: Response, db: Session = Depends(get_db)):
+def login(
+    payload: AuthLoginRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
     user = db.query(UserORM).filter(UserORM.email == payload.email).first()
     if not user:
-        raise HTTPException(401, "Invalid credentials")
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
     cred = db.get(UserCredentialORM, user.id)
     if not cred or not verify_password(payload.password, cred.password_hash):
-        raise HTTPException(401, "Invalid credentials")
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
     token = create_access_token({"sub": user.id})
-    response = JSONResponse({"ok": True})
-    response.set_cookie(
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
         key="access_token",
         value=token,
         httponly=True,
@@ -543,14 +629,14 @@ def login(payload: AuthLoginRequest, response: Response, db: Session = Depends(g
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
-    return response
+    return resp
 
 @app.post("/auth/logout")
-def logout(response: Response):
-    # Just clear the cookie; frontend will reload
+def logout():
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("access_token", path="/")
     return resp
+
 
 # ============================================================
 
@@ -1679,3 +1765,53 @@ Memory Context:
     db.commit()
 
     return {"answer": answer}
+
+# -----------------------------
+# Daily Brief (MVP)
+# -----------------------------
+from textwrap import dedent
+
+@app.get("/daily-brief")
+def daily_brief(request: Request, db: Session = Depends(get_db)):
+    user = require_user(request, db)
+
+    # Grab the last N messages for this user across rooms (very simple)
+    recent_messages = (
+        db.query(MessageORM)
+        .filter(MessageORM.sender_id == user.id)
+        .order_by(MessageORM.created_at.desc())
+        .limit(30)
+        .all()
+    )
+
+    # Build a tiny text context
+    lines = []
+    for m in reversed(recent_messages):
+        ts = m.created_at.isoformat() if m.created_at else ""
+        lines.append(f"[{ts}] ({m.room_id}) {m.content}")
+    context_blob = "\n".join(lines) or "No recent activity."
+
+    prompt = dedent(
+        f"""
+        You are an assistant summarizing this user's recent Parallel activity.
+
+        Recent messages (newest last):
+        {context_blob}
+
+        Write a concise daily brief with:
+        - 3–5 bullet points about what they worked on
+        - 1–3 suggested follow-ups or next steps
+        """
+    ).strip()
+
+    # Use your configured OpenAI client/model
+    completion = openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": "You summarize daily work activity."},
+            {"role": "user", "content": prompt},
+        ],
+    )
+
+    summary = completion.choices[0].message.content.strip()
+    return {"summary": summary}

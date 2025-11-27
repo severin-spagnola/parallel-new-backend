@@ -25,6 +25,11 @@ from models import (
     AgentProfile as AgentORM,
     Task as TaskORM,
 )
+from models import (
+    CreateUserRequest, AuthLoginRequest, InboxCreateRequest, NotificationOut,
+    RoleUpdate, TaskIn, TaskOut, TaskUpdate, CreateRoomRequest, CreateRoomResponse,
+    MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut
+)
 
 from openai import OpenAI
 from config import OPENAI_MODEL, openai_client, COOKIE_SECURE
@@ -153,61 +158,12 @@ GITHUB_MOCK_CONTENT = {
 
 # ============================================================
 
-class AuthLoginRequest(BaseModel):
-    email: str
-    password: str
-
-class MemoryQueryRequest(BaseModel):
-    question: str
-
-class UserOut(BaseModel):
-    id: str
-    email: str
-    name: str
-    created_at: datetime
-    # optional but nice so frontend can show it:
-    role: Optional[str] = None  
-
-    class Config:
-        from_attributes = True
-
-class CreateUserRequest(BaseModel):
-    email: str
-    name: str
-    password: str
-    role: str 
-
-class CreateRoomRequest(BaseModel):
-    room_name: str
-
-    class Config:
-        validate_by_name = True
-        fields = {
-            "room_name": "roomName",  # accept both room_name and roomName
-        }
-
-class CreateRoomResponse(BaseModel):
-    room_id: str
-    room_name: str
-
 class AskModeRequest(BaseModel):
     user_id: str
     user_name: str
     content: str
     mode: Literal["self", "teammate", "team"] = "self"
     target_agent: Optional[str] = None
-
-class MessageOut(BaseModel):
-    id: str
-    sender_id: str
-    sender_name: str
-    role: str
-    content: str
-    created_at: datetime
-
-    class Config:
-        from_attributes = True
-
 
 class RoomResponse(BaseModel):
     room_id: str
@@ -219,14 +175,6 @@ class RoomResponse(BaseModel):
 
     class Config:
         from_attributes = True
-
-class InboxCreateRequest(BaseModel):
-    content: str
-    room_id: Optional[str] = None
-    source_message_id: Optional[str] = None
-    priority: Optional[str] = None
-    tags: List[str] = []
-
 
 class InboxUpdateRequest(BaseModel):
     status: Literal["open", "done", "archived"]
@@ -252,42 +200,6 @@ class NotificationCreate(BaseModel):
     tags: List[str] = []
     type: Optional[str] = "task"
     task_id: Optional[str] = None
-
-class NotificationOut(BaseModel):
-    id: str
-    user_id: str
-    type: str
-    title: str
-    message: str
-    task_id: Optional[str] = None
-    created_at: datetime
-    is_read: bool
-
-    class Config:
-        from_attributes = True
-
-class RoleUpdate(BaseModel):
-    role: str
-
-class TaskIn(BaseModel):
-    title: str
-    description: Optional[str] = ""
-    assignee_id: str
-
-class TaskUpdate(BaseModel):
-    status: str
-
-class TaskOut(BaseModel):
-    id: str
-    title: str
-    description: str
-    assignee_id: str
-    status: str
-    created_at: datetime
-    updated_at: datetime
-
-    class Config:
-        from_attributes = True
 
 # ============================================================
 
@@ -382,6 +294,29 @@ def build_system_context(db: Session, room: RoomORM) -> str:
     return ctx
 
 import inspect
+
+@app.get("/org/me", response_model=OrgOut)
+def org_me(request: Request, db: Session = Depends(get_db)):
+    user = require_current_user(request, db)
+    org = get_or_create_org_for_user(db, user)
+
+    # if you wired OrganizationORM.users relationship, this will work
+    members = []
+    if getattr(org, "users", None):
+        for u in org.users:
+            members.append(
+                OrgMemberOut(
+                    id=u.id,
+                    name=u.name or u.email,
+                    role=getattr(u, "role", None),
+                )
+            )
+
+    return OrgOut(
+        id=org.id,
+        name=org.name,
+        members=members,
+    )
 
 def build_system_prompt_for_room(
     db: Session,
@@ -544,8 +479,17 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 
 # ============================================================
 
+from config import INVITE_CODE
+
 @app.post("/auth/register", response_model=UserOut)
 def register(payload: CreateUserRequest, response: Response, db: Session = Depends(get_db)):
+    if INVITE_CODE:
+        if not payload.invite_code or payload.invite_code != INVITE_CODE:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid invite code.",
+            )
+        
     exists = db.query(UserORM).filter(UserORM.email == payload.email).first()
     if exists:
         raise HTTPException(400, "Email already registered")
@@ -1547,8 +1491,32 @@ def maybe_send_approved_message(
     publish_status(room.id, "notification_sent", {"recipient": recipient.name})
     return bot_msg
 
-from config import openai_client, OPENAI_MODEL
-from models import Message as MessageORM, Room as RoomORM, User as UserORM
+def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
+    """
+    Ensure each human user has exactly one AgentORM row
+    that represents their personal AI rep.
+    """
+    agent = (
+        db.query(AgentORM)
+        .filter(AgentORM.user_id == user.id)
+        .first()
+    )
+    if agent:
+        return agent
+
+    agent = AgentORM(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        name=f"{user.name or user.email}'s Rep",
+        persona_json={
+            "style": "default",
+            "description": f"AI representative for {user.name or user.email}",
+        },
+    )
+    db.add(agent)
+    db.commit()
+    db.refresh(agent)
+    return agent
 
 @app.post("/rooms/{room_id}/ask", response_model=RoomResponse)
 def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = Depends(get_db)):
@@ -1660,11 +1628,15 @@ def get_memory(room_id: str, request: Request, db: Session = Depends(get_db)):
         "count": len(notes),
     }
 
-
 @app.post("/rooms/{room_id}/memory/query")
-def query_memory(room_id: str, payload: MemoryQueryRequest, request: Request, db: Session = Depends(get_db)):
+def query_memory(
+    room_id: str,
+    payload: MemoryQueryRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     """
-    Small helper: asks the coordinator model ONLY using memory context.
+    Small helper: asks the model ONLY using memory context.
     """
     user = require_user(request, db)
 
@@ -1684,146 +1656,26 @@ def query_memory(room_id: str, payload: MemoryQueryRequest, request: Request, db
 
     system_prompt = f"""
 You are the memory subsystem for room "{room.name}".
-Only answer based on memory context below.
+
+You ONLY answer based on the memory context below.
+If the answer is not present, say you don't know.
 Never invent details.
 
 Memory Context:
 {text or "(empty)"}
-    """
+""".strip()
 
-    client = CLIENTS["coordinator"]
-    answer = run_ai(client, system_prompt, payload.question)
+    # ✅ use the same client as everywhere else
+    answer = run_ai(openai_client, system_prompt, payload.question)
 
     # optional: log memory usage
-    append_memory(db, room, agent_id="coordinator", content=f"Memory queried: {payload.question}", importance=0.05)
+    append_memory(
+        db,
+        room,
+        agent_id="coordinator",
+        content=f"Memory queried: {payload.question}",
+        importance=0.05,
+    )
     db.commit()
 
     return {"answer": answer}
-
-def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
-    agent = (
-        db.query(AgentORM)
-        .filter(AgentORM.user_id == user.id)
-        .first()
-    )
-    if agent:
-        return agent
-
-    agent = AgentORM(
-        id=str(uuid.uuid4()),
-        user_id=user.id,
-        name=f"{user.name}'s Rep",
-        persona_json={
-            "style": "default",
-            "description": f"AI representative for {user.name}",
-        },
-    )
-    db.add(agent)
-    db.commit()
-    db.refresh(agent)
-    return agent
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# def build_team_activity_summary(
-#     db: Session,
-#     role: Optional[str],
-#     max_users: int = 12,
-#     max_msgs_per_user: int = 3,
-# ) -> str:
-#     """
-#     DEBUG VERSION: print absolutely everything about same-team users
-#     and their recent messages so we can see why 'a' is “invisible”.
-#     """
-#     print("=== DEBUG: build_team_activity_summary called, role =", role)
-
-#     if not role:
-#         print("DEBUG: no role provided, returning empty summary")
-#         return ""
-
-#     # 1) who is on this team?
-#     teammates = (
-#         db.query(UserORM)
-#         .filter(UserORM.role == role)
-#         .order_by(UserORM.created_at.asc())
-#         .limit(max_users)
-#         .all()
-#     )
-
-#     print("DEBUG: teammates for role", role, "→", [
-#         {"id": u.id, "name": u.name, "role": u.role} for u in teammates
-#     ])
-
-#     if not teammates:
-#         return ""
-
-#     lines: list[str] = []
-
-#     for u in teammates:
-#         print("\n--- DEBUG: teammate ---")
-#         print("id:", u.id, "name:", u.name, "role:", u.role)
-
-#         msgs = (
-#             db.query(MessageORM)
-#             .filter(
-#                 MessageORM.sender_id == f"user:{u.id}",
-#                 MessageORM.role == "user",
-#             )
-#             .order_by(MessageORM.created_at.desc())
-#             .limit(max_msgs_per_user)
-#             .all()
-#         )
-
-#         print(f"DEBUG: found {len(msgs)} recent user messages for", u.name)
-#         for m in msgs:
-#             preview = (m.content or "").replace("\n", " ")
-#             if len(preview) > 80:
-#                 preview = preview[:77] + "..."
-#             print(
-#                 "  msg:",
-#                 {
-#                     "id": m.id,
-#                     "room_id": m.room_id,
-#                     "sender_id": m.sender_id,
-#                     "role": m.role,
-#                     "created_at": m.created_at.isoformat() if m.created_at else None,
-#                     "content": preview,
-#                 },
-#             )
-
-#         if not msgs:
-#             lines.append(f"- {u.name} has no recent visible activity I can see.")
-#             continue
-
-#         snippets: list[str] = []
-#         for m in msgs:
-#             text = (m.content or "").strip().replace("\n", " ")
-#             if len(text) > 80:
-#                 text = text[:77] + "..."
-#             snippets.append(f"\"{text}\"")
-
-#         joined = "; ".join(reversed(snippets))
-#         lines.append(f"- {u.name} has been working on: {joined}")
-
-#     summary = "\n".join(lines)
-#     print("=== DEBUG: build_team_activity_summary result ===")
-#     print(summary or "(empty)")
-#     print("===============================================")
-#     return summary
-

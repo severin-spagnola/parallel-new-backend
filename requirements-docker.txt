@@ -34,3 +34,4 @@ spoon-cli==0.1.0
 # tiktoken==0.7.0
 # numpy==1.26.4
 cors
+authlib
