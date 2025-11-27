@@ -98,25 +98,6 @@ SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 
-AUTH_COOKIE_NAME = "access_token"
-
-def set_auth_cookie(resp: Response, token: str):
-    resp.set_cookie(
-        key=AUTH_COOKIE_NAME,
-        value=token,
-        httponly=True,
-        secure=COOKIE_SECURE,      # True in prod, False in local http
-        samesite="lax",            # you're same-site; "lax" works great
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
-
-def clear_auth_cookie(resp: Response):
-    resp.delete_cookie(
-        key=AUTH_COOKIE_NAME,
-        path="/",
-    )
-
 # ---- middleware ----
 app.add_middleware(
     CORSMiddleware,
@@ -510,14 +491,40 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 # ============================================================
 
 from config import INVITE_CODE
+from fastapi.encoders import jsonable_encoder
+
+AUTH_COOKIE_NAME = "access_token"
+
+oauth = OAuth()
+
+google = oauth.register(
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+def set_auth_cookie(resp: JSONResponse, token: str) -> None:
+    resp.set_cookie(
+        key="access_token",
+        value=token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="none",
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+    )
+
+def clear_auth_cookie(resp: Response):
+    resp.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+    )
 
 @api_router.post("/auth/register", response_model=UserOut)
-def register(
-    payload: CreateUserRequest,
-    response: Response,
-    db: Session = Depends(get_db),
-):
-    # Optional global invite gate (you can phase this out once org invites are fully in)
+def register(payload: CreateUserRequest, db: Session = Depends(get_db)):
+    # Optional global invite gate
     if INVITE_CODE:
         if not payload.invite_code or payload.invite_code != INVITE_CODE:
             raise HTTPException(
@@ -548,33 +555,44 @@ def register(
     db.commit()
     db.refresh(user)
 
-    # 🔗 attach org/role if there is an invite for this email
+    # attach invite → org / role if any
     attach_invited_org_and_role(db, user)
 
-    # 🔐 Auto-login after registration
     token = create_access_token({"sub": user.id})
-    data = UserOut.model_validate(user).model_dump()
-    resp = JSONResponse(data)
+
+    # Serialize safely
+    user_out = UserOut.model_validate(user)
+    data = jsonable_encoder(user_out)
+
+    resp = JSONResponse(content=data)
     set_auth_cookie(resp, token)
     return resp
 
+@api_router.post("/auth/login")
+def login(payload: AuthLoginRequest, db: Session = Depends(get_db)):
+    user = db.query(UserORM).filter(UserORM.email == payload.email).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
-oauth = OAuth()
+    cred = db.get(UserCredentialORM, user.id)
+    if not cred or not verify_password(payload.password, cred.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
-google = oauth.register(
-    name="google",
-    client_id=os.getenv("GOOGLE_CLIENT_ID"),
-    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
-    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-    client_kwargs={"scope": "openid email profile"},
-)
+    token = create_access_token({"sub": user.id})
+    resp = JSONResponse({"ok": True})
+    set_auth_cookie(resp, token)
+    return resp
 
+@api_router.post("/auth/logout")
+def logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("access_token", path="/")
+    return resp
 
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
     redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
     return await google.authorize_redirect(request, redirect_uri)
-
 
 @api_router.get("/auth/google/callback")
 async def google_callback(
@@ -590,7 +608,6 @@ async def google_callback(
     email = userinfo["email"]
     name = userinfo.get("name") or email.split("@")[0]
 
-    # Find or create user
     user = db.query(UserORM).filter(UserORM.email == email).first()
     if not user:
         user = UserORM(
@@ -600,7 +617,6 @@ async def google_callback(
             role=None,
             created_at=datetime.now(timezone.utc),
         )
-        # random password hash so the row satisfies NOT NULL
         cred = UserCredentialORM(
             user_id=user.id,
             password_hash=hash_password(str(uuid.uuid4())),
@@ -611,12 +627,9 @@ async def google_callback(
         db.commit()
         db.refresh(user)
 
-    # 🔗 attach org/role if invited
     attach_invited_org_and_role(db, user)
 
     token_str = create_access_token({"sub": user.id})
-
-    # After Google login, send to /app (your dashboard shell)
     frontend_app_url = os.getenv("FRONTEND_APP_URL", "https://parallelos.ai/app")
 
     resp = RedirectResponse(url=frontend_app_url)
@@ -629,33 +642,6 @@ def debug_google():
     return {
         "GOOGLE_REDIRECT_URI": os.getenv("GOOGLE_REDIRECT_URI"),
     }
-
-@api_router.post("/auth/login")
-def login(
-    payload: AuthLoginRequest,
-    response: Response,
-    db: Session = Depends(get_db),
-):
-    user = db.query(UserORM).filter(UserORM.email == payload.email).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    cred = db.get(UserCredentialORM, user.id)
-    if not cred or not verify_password(payload.password, cred.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    token = create_access_token({"sub": user.id})
-    resp = JSONResponse({"ok": True})
-    set_auth_cookie(resp, token)
-    return resp
-
-
-@api_router.post("/auth/logout")
-def logout():
-    resp = JSONResponse({"ok": True})
-    clear_auth_cookie(resp)
-    return resp
-
 
 # ============================================================
 
