@@ -237,17 +237,17 @@ class EventLog(Base):
 # ORG INVITATIONS
 # ---------------------------
 
-class OrgInvite(Base):
-    __tablename__ = "org_invites"
+# class OrgInvite(Base):
+#     __tablename__ = "org_invites"
 
-    id = Column(String, primary_key=True, index=True)
-    org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
-    email = Column(String, nullable=False)
-    token = Column(String, unique=True, nullable=False)
-    created_at = Column(DateTime, default=datetime.now(timezone.utc))
-    accepted_at = Column(DateTime, nullable=True)
+#     id = Column(String, primary_key=True, index=True)
+#     org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+#     email = Column(String, nullable=False)
+#     token = Column(String, unique=True, nullable=False)
+#     created_at = Column(DateTime, default=datetime.now(timezone.utc))
+#     accepted_at = Column(DateTime, nullable=True)
 
-    org = relationship("Organization", back_populates="invites")
+#     org = relationship("Organization", back_populates="invites")
 
 class OrgMemberOut(BaseModel):
     id: str
@@ -366,13 +366,21 @@ class ActivateRequest(BaseModel):
 class OrgInvite(Base):
     __tablename__ = "org_invites"
 
-    id = Column(String, primary_key=True)
+    id = Column(String, primary_key=True, index=True)
     org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
     email = Column(String, nullable=False, index=True)
+
+    # Keep token for now so the schema matches the existing table
+    token = Column(String, unique=True, nullable=True)  # make nullable for future flexibility
+
+    # New fields
     role = Column(String, nullable=True)
-    invited_by_user_id = Column(String, ForeignKey("users.id"), nullable=False)
+    invited_by_user_id = Column(String, ForeignKey("users.id"), nullable=True)
+
     created_at = Column(DateTime(timezone=True), default=datetime.now(timezone.utc))
     accepted_at = Column(DateTime(timezone=True), nullable=True)
+
+    org = relationship("Organization", back_populates="invites")
 
 class CreateOrgInviteRequest(BaseModel):
     email: str
