@@ -696,7 +696,7 @@ def read_me(current_user: UserORM = Depends(get_current_user)):
 
     # Only need an invite if:
     # - we actually configured one, AND
-    # - user has no role yet, AND
+    # - user has no role yet (hasn't been activated), AND
     # - they are not an admin
     needs_invite = bool(INVITE_CODE) and (role is None) and not is_admin
 
@@ -725,7 +725,7 @@ def activate_account(
         if not payload.invite_code or payload.invite_code != INVITE_CODE:
             raise HTTPException(status_code=400, detail="Invalid invite code")
 
-    # Minimal "activation": set their role if provided.
+    # Set their role if provided (optional)
     if payload.role:
         if ROLE_OPTIONS and payload.role not in ROLE_OPTIONS:
             raise HTTPException(
@@ -733,10 +733,18 @@ def activate_account(
                 detail=f"Role must be one of: {', '.join(ROLE_OPTIONS)}",
             )
         user.role = payload.role
-
+    
+    # Mark as activated by setting a default role or flag
+    # This ensures needs_invite becomes false
+    if not user.role:
+        user.role = "Member"  # Default role - just to pass the needs_invite check
+    
     db.add(user)
     db.commit()
     db.refresh(user)
+    
+    print(f"✅ User activated: {user.email}, role: {user.role}")
+    
     return user
 
 class CreateOrgInviteRequest(BaseModel):
