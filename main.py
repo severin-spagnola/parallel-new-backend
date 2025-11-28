@@ -14,6 +14,8 @@ from sqlalchemy import func
 from authlib.integrations.starlette_client import OAuth
 from starlette.requests import Request as StarletteRequest
 
+from starlette.middleware.sessions import SessionMiddleware
+
 from database import SessionLocal, Base, engine
 from models import (
     User as UserORM,
@@ -71,6 +73,13 @@ SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,   # same key you already use for JWTs
+    same_site="none",        # needed for cross-origin
+    https_only=True,         # OK in production, see note below for local dev
+)
+
 # ---- middleware ----
 app.add_middleware(
     CORSMiddleware,
@@ -79,13 +88,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# app.add_middleware(
-#     SessionMiddleware,
-#     secret_key=SECRET_KEY,   # same key you already use for JWTs
-#     same_site="lax",        # needed for cross-site Google auth
-#     https_only=True,         # OK in production, see note below for local dev
-# )
 
 # Allowed user roles (short-term); can override via env
 ROLE_OPTIONS = [
