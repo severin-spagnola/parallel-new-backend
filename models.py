@@ -13,7 +13,6 @@ from pydantic import BaseModel, EmailStr
 from typing import Optional
 from datetime import datetime
 
-
 # ---------------------------
 # USERS
 # ---------------------------
@@ -25,7 +24,10 @@ class User(Base):
     email = Column(String, unique=True, index=True, nullable=False)
     name = Column(String, nullable=False)
     role = Column(String, nullable=True)
+
     preferences = Column(JSON, default=dict)
+    permissions = Column(JSON, default=dict)  # ✅ DB field
+
     created_at = Column(DateTime, default=datetime.now(timezone.utc))
 
     # relationships
@@ -265,6 +267,8 @@ class UserOut(BaseModel):
     # optional but nice so frontend can show it:
     role: Optional[str] = None  
 
+    permissions = Column(JSON, default=dict)
+
     class Config:
         from_attributes = True
 
@@ -384,3 +388,7 @@ class OrgInvite(Base):
 class CreateOrgInviteRequest(BaseModel):
     email: str
     role: Optional[str] = None
+
+class Permissions(BaseModel):
+    frontend: bool = True
+    backend: bool = True

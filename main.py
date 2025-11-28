@@ -33,11 +33,11 @@ from models import (
     CreateUserRequest, AuthLoginRequest, InboxCreateRequest, NotificationOut,
     RoleUpdate, TaskIn, TaskOut, TaskUpdate, CreateRoomRequest, CreateRoomResponse,
     MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut, ActivateRequest,
-    OrgInvite
+    OrgInvite, Permissions
 )
 
 from openai import OpenAI
-from config import OPENAI_MODEL, openai_client, COOKIE_SECURE
+from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -854,38 +854,6 @@ def ensure_room_access(
             )
 
     return room
-
-
-@api_router.get("/rooms")
-def list_rooms(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    org = get_or_create_org_for_user(db, user)
-
-    rooms = (
-        db.query(RoomORM)
-        .filter(RoomORM.org_id == org.id)
-        .order_by(RoomORM.created_at.desc())
-        .all()
-    )
-
-    result = []
-    for room in rooms:
-        message_count = (
-            db.query(MessageORM)
-            .filter(MessageORM.room_id == room.id)
-            .count()
-        )
-        result.append(
-            {
-                "id": room.id,
-                "name": room.name,
-                "created_at": room.created_at.isoformat() if room.created_at else None,
-                "message_count": message_count,
-            }
-        )
-
-    return result
-
 @api_router.post("/rooms", response_model=CreateRoomResponse)
 def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depends(get_db)):
     user = require_user(request, db)
@@ -903,27 +871,12 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
 
     return CreateRoomResponse(room_id=room.id, room_name=room.name)
 
-@api_router.delete("/rooms/{room_id}", status_code=204)
-def delete_room(room_id: str, request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
+@api_router.get("/rooms/{room_id}", response_model=RoomResponse)
+def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
+    user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
-    if not room:
-        raise HTTPException(404, "Room not found")
-
-    ensure_room_access(db, user, room)
-
-    name_lower = (room.name or "").strip().lower()
-    if name_lower in {"team", "team room"}:
-        raise HTTPException(400, "Cannot delete the team room")
-
-    db.query(MessageORM).filter(MessageORM.room_id == room_id).delete(synchronize_session=False)
-    db.query(MemoryORM).filter(MemoryORM.room_id == room_id).delete(synchronize_session=False)
-    db.query(InboxTaskORM).filter(InboxTaskORM.room_id == room_id).delete(synchronize_session=False)
-
-    db.delete(room)
-    db.commit()
-
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    room = ensure_room_access(db, user, room)
+    return room_to_response(db, room)
 
 CANONICAL_ROOMS = {
     "engineering": "Engineering Room",
@@ -1920,6 +1873,121 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
 
 
+
+
+
+
+# Add this after your existing room endpoints (around line 400-500)
+
+@api_router.get("/rooms")
+async def list_rooms(
+    current_user: UserORM = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """List all rooms in the current user's organization."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    # Find user's org
+    org = db.query(OrganizationORM).filter(
+        OrganizationORM.owner_user_id == current_user.id
+    ).first()
+    
+    if not org:
+        return []
+    
+    # Fetch all rooms in this org
+    rooms = db.query(RoomORM).filter(
+        RoomORM.org_id == org.id
+    ).order_by(RoomORM.created_at.desc()).all()
+    
+    # Build response with message counts
+    room_list = []
+    for room in rooms:
+        message_count = db.query(MessageORM).filter(
+            MessageORM.room_id == room.id
+        ).count()
+        
+        room_list.append({
+            "id": room.id,
+            "name": room.name,
+            "created_at": room.created_at.isoformat(),
+            "message_count": message_count,
+            "project_summary": room.project_summary or "",
+        })
+    
+    return room_list
+
+@api_router.delete("/rooms/{room_id}", status_code=204)
+async def delete_room(
+    room_id: str,
+    current_user: UserORM = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Delete a room. Only org owner can delete rooms."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    room = db.query(RoomORM).filter(RoomORM.id == room_id).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    
+    # Check if user owns the org
+    org = db.query(OrganizationORM).filter(
+        OrganizationORM.id == room.org_id,
+        OrganizationORM.owner_user_id == current_user.id
+    ).first()
+    
+    if not org:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this room")
+    
+    # Don't allow deleting the "team" room
+    if room.name.lower() == "team":
+        raise HTTPException(status_code=400, detail="Cannot delete the team room")
+    
+    # Delete associated records
+    db.query(MessageORM).filter(MessageORM.room_id == room_id).delete()
+    db.query(MemoryORM).filter(MemoryORM.room_id == room_id).delete()
+    db.query(InboxTaskORM).filter(InboxTaskORM.room_id == room_id).delete()
+    
+    # Delete room
+    db.delete(room)
+    db.commit()
+    
+    return None
+
+@api_router.patch("/users/{user_id}/permissions", response_model=UserOut)
+def update_user_permissions(
+    user_id: str,
+    payload: Permissions,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    # 1) Auth: use your existing helper
+    current_user = require_user(request, db)
+
+    # 2) Simple admin check using ADMIN_EMAILS from config.py
+    if current_user.email.lower() not in config.ADMIN_EMAILS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to manage permissions",
+        )
+
+    # 3) Look up the target user
+    user = db.query(UserORM).filter(UserORM.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    # 4) Update JSON field & save
+    user.permissions = payload.dict()
+    db.commit()
+    db.refresh(user)
+
+    # 5) Return in the same shape as /me / /team
+    return user_to_dict(user)
 
 
 
