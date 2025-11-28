@@ -492,11 +492,9 @@ def logout():
 
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
-    # builds https://parallelos.ai/api/auth/google/callback in prod,
-    # http://localhost:8000/api/auth/google/callback in dev, etc.
-    redirect_uri = str(request.url_for("google_callback"))
+    # Explicitly set redirect URI to match Google Console configuration
+    redirect_uri = "https://api.parallelos.ai/api/auth/google/callback"
     return await google.authorize_redirect(request, redirect_uri)
-
 
 @api_router.get("/auth/google/callback")
 async def google_callback(
