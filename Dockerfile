@@ -17,9 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies (cached layer)
-COPY requirements.txt .
+# Use the docker-specific lockfile so all prod deps (incl. SQLAlchemy) are installed.
+COPY requirements-docker.txt .
 RUN python -m pip install --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements-docker.txt
 
 # Copy application code
 COPY . .
