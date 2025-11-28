@@ -34,7 +34,6 @@ class User(Base):
     credentials = relationship("UserCredential", back_populates="user", uselist=False)
     sentiments = relationship("UserSentiment", back_populates="user")
 
-
 # ---------------------------
 # USER CREDENTIALS
 # ---------------------------

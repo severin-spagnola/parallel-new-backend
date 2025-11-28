@@ -1861,6 +1861,179 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
     summary = completion.choices[0].message.content.strip()
     return {"summary": summary}
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Add this after your existing room endpoints (around line 400-500)
+
+@api_router.get("/rooms")
+async def list_rooms(
+    current_user: UserORM = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """List all rooms in the current user's organization."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    # Find user's org
+    org = db.query(OrganizationORM).filter(
+        OrganizationORM.owner_user_id == current_user.id
+    ).first()
+    
+    if not org:
+        return []
+    
+    # Fetch all rooms in this org
+    rooms = db.query(RoomORM).filter(
+        RoomORM.org_id == org.id
+    ).order_by(RoomORM.created_at.desc()).all()
+    
+    # Build response with message counts
+    room_list = []
+    for room in rooms:
+        message_count = db.query(MessageORM).filter(
+            MessageORM.room_id == room.id
+        ).count()
+        
+        room_list.append({
+            "id": room.id,
+            "name": room.name,
+            "created_at": room.created_at.isoformat(),
+            "message_count": message_count,
+            "project_summary": room.project_summary or "",
+        })
+    
+    return room_list
+
+
+@api_router.post("/rooms", status_code=201)
+async def create_room(
+    request: CreateRoomRequest,
+    current_user: UserORM = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Create a new room in the user's organization."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    # Get or create user's org
+    org = db.query(OrganizationORM).filter(
+        OrganizationORM.owner_user_id == current_user.id
+    ).first()
+    
+    if not org:
+        # Create org for user
+        import uuid
+        org_id = str(uuid.uuid4())
+        org = OrganizationORM(
+            id=org_id,
+            name=f"{current_user.name}'s Organization",
+            owner_user_id=current_user.id
+        )
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+    
+    # Create the room
+    import uuid
+    room_id = str(uuid.uuid4())
+    room = RoomORM(
+        id=room_id,
+        org_id=org.id,
+        name=request.room_name,
+        project_summary="",
+        memory_summary="",
+        summary_version=1
+    )
+    
+    db.add(room)
+    db.commit()
+    db.refresh(room)
+    
+    # Add welcome message
+    welcome_msg_id = str(uuid.uuid4())
+    welcome_msg = MessageORM(
+        id=welcome_msg_id,
+        room_id=room.id,
+        sender_id="system",
+        sender_name="Parallel",
+        role="assistant",
+        content=f"Welcome to {request.room_name}! This room was created by {current_user.name}."
+    )
+    db.add(welcome_msg)
+    db.commit()
+    
+    return {
+        "room_id": room.id,
+        "room_name": room.name,
+        "created_at": room.created_at.isoformat(),
+    }
+
+
+@api_router.delete("/rooms/{room_id}", status_code=204)
+async def delete_room(
+    room_id: str,
+    current_user: UserORM = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Delete a room. Only org owner can delete rooms."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    room = db.query(RoomORM).filter(RoomORM.id == room_id).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    
+    # Check if user owns the org
+    org = db.query(OrganizationORM).filter(
+        OrganizationORM.id == room.org_id,
+        OrganizationORM.owner_user_id == current_user.id
+    ).first()
+    
+    if not org:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this room")
+    
+    # Don't allow deleting the "team" room
+    if room.name.lower() == "team":
+        raise HTTPException(status_code=400, detail="Cannot delete the team room")
+    
+    # Delete associated records
+    db.query(MessageORM).filter(MessageORM.room_id == room_id).delete()
+    db.query(MemoryORM).filter(MemoryORM.room_id == room_id).delete()
+    db.query(InboxTaskORM).filter(InboxTaskORM.room_id == room_id).delete()
+    
+    # Delete room
+    db.delete(room)
+    db.commit()
+    
+    return None
+
+
+
+
+
+
+
+
+
+
+
+
+
 @app.on_event("startup")
 def on_startup():
     Base.metadata.create_all(bind=engine)

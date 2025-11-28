@@ -11,6 +11,10 @@ from jose import jwt, JWTError
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+from authlib.integrations.starlette_client import OAuth
+from starlette.requests import Request as StarletteRequest
+
+from starlette.middleware.sessions import SessionMiddleware
 
 from database import SessionLocal, Base, engine
 from models import (
@@ -28,7 +32,8 @@ from models import (
 from models import (
     CreateUserRequest, AuthLoginRequest, InboxCreateRequest, NotificationOut,
     RoleUpdate, TaskIn, TaskOut, TaskUpdate, CreateRoomRequest, CreateRoomResponse,
-    MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut
+    MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut, ActivateRequest,
+    OrgInvite
 )
 
 from openai import OpenAI
@@ -45,36 +50,11 @@ logger.setLevel(logging.INFO)
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # App + CORS
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ============================================================
+from starlette.middleware.sessions import SessionMiddleware
 
 app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
@@ -84,10 +64,23 @@ origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
     "https://www.parallelos.ai",
-    "https://app.parallelos.ai", 
 ]
+
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+# ---- auth config (unchanged) ----
+SECRET_KEY = os.getenv("SECRET_KEY")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 1440
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,   # same key you already use for JWTs
+    same_site="none",        # needed for cross-origin
+    https_only=True,         # OK in production, see note below for local dev
+)
+
+# ---- middleware ----
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -96,19 +89,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@api_router.on_event("startup")
-def on_startup():
-    # Ensure all tables exist (dev shortcut instead of running migrations)
-    Base.metadata.create_all(bind=engine)
-
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret")
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 1440
-
 # Allowed user roles (short-term); can override via env
 ROLE_OPTIONS = [
     r.strip()
-    for r in os.getenv("ROLE_OPTIONS", "Product,Engineering,Design,Data,Ops,Other").split(",")
+    for r in os.getenv("ROLE_OPTIONS").split(",")
     if r.strip()
 ]
 
@@ -129,33 +113,7 @@ GITHUB_MOCK_CONTENT = {
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Models + classes
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -206,33 +164,7 @@ class NotificationCreate(BaseModel):
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Utilities
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -450,46 +382,50 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Auth shit
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
 
 from config import INVITE_CODE
+from fastapi.encoders import jsonable_encoder
+
+AUTH_COOKIE_NAME = "access_token"
+
+oauth = OAuth()
+
+google = oauth.register(
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+def set_auth_cookie(resp: JSONResponse, token: str) -> None:
+    resp.set_cookie(
+        key="access_token",
+        value=token,
+        httponly=True,
+        secure=True,  # Changed: Always True in production
+        samesite="none",  # Keep as "none" for cross-origin
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+        domain=".parallelos.ai",  # NEW: Add this line!
+    )
+
+def clear_auth_cookie(resp: Response):
+    resp.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        domain=".parallelos.ai",  # NEW: Add this line!
+        samesite="none",
+        secure=True,
+    )
 
 @api_router.post("/auth/register", response_model=UserOut)
-def register(
-    payload: CreateUserRequest,
-    response: Response,
-    db: Session = Depends(get_db),
-):
-    # Optional invite gate
+def register(payload: CreateUserRequest, db: Session = Depends(get_db)):
+    # Optional global invite gate
     if INVITE_CODE:
         if not payload.invite_code or payload.invite_code != INVITE_CODE:
             raise HTTPException(
@@ -518,41 +454,46 @@ def register(
     db.add(user)
     db.add(cred)
     db.commit()
+    db.refresh(user)
+
+    # attach invite → org / role if any
+    attach_invited_org_and_role(db, user)
 
     token = create_access_token({"sub": user.id})
-    resp = JSONResponse(UserOut.model_validate(user).model_dump())
-    resp.set_cookie(
-        key="access_token",
-        value=token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
+
+    # Serialize safely
+    user_out = UserOut.model_validate(user)
+    data = jsonable_encoder(user_out)
+
+    resp = JSONResponse(content=data)
+    set_auth_cookie(resp, token)
     return resp
 
-from authlib.integrations.starlette_client import OAuth
-from fastapi import APIRouter
+@api_router.post("/auth/login")
+def login(payload: AuthLoginRequest, db: Session = Depends(get_db)):
+    user = db.query(UserORM).filter(UserORM.email == payload.email).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
-oauth = OAuth()
+    cred = db.get(UserCredentialORM, user.id)
+    if not cred or not verify_password(payload.password, cred.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
-google = oauth.register(
-    name="google",
-    client_id=os.getenv("GOOGLE_CLIENT_ID"),
-    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
-    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-    client_kwargs={"scope": "openid email profile"},
-)
+    token = create_access_token({"sub": user.id})
+    resp = JSONResponse({"ok": True})
+    set_auth_cookie(resp, token)
+    return resp
 
-from starlette.requests import Request as StarletteRequest
+@api_router.post("/auth/logout")
+def logout():
+    resp = JSONResponse({"ok": True})
+    clear_auth_cookie(resp)
+    return resp
 
 @api_router.get("/auth/google/login")
 async def google_login(request: StarletteRequest):
-    redirect_uri = os.getenv(
-        "GOOGLE_REDIRECT_URI",
-        "http://localhost:8000/auth/google/callback",
-    )
+    # Explicitly set redirect URI to match Google Console configuration
+    redirect_uri = "https://api.parallelos.ai/api/auth/google/callback"
     return await google.authorize_redirect(request, redirect_uri)
 
 @api_router.get("/auth/google/callback")
@@ -569,7 +510,6 @@ async def google_callback(
     email = userinfo["email"]
     name = userinfo.get("name") or email.split("@")[0]
 
-    # Find or create user
     user = db.query(UserORM).filter(UserORM.email == email).first()
     if not user:
         user = UserORM(
@@ -579,7 +519,6 @@ async def google_callback(
             role=None,
             created_at=datetime.now(timezone.utc),
         )
-        # random password hash so the row satisfies NOT NULL
         cred = UserCredentialORM(
             user_id=user.id,
             password_hash=hash_password(str(uuid.uuid4())),
@@ -588,57 +527,23 @@ async def google_callback(
         db.add(user)
         db.add(cred)
         db.commit()
+        db.refresh(user)
+
+    attach_invited_org_and_role(db, user)
 
     token_str = create_access_token({"sub": user.id})
-
-    # After Google login, send to /app (your dashboard shell)
-    frontend_app_url = os.getenv("FRONTEND_APP_URL", "https://parallelos.ai/app")
+    frontend_app_url = os.getenv("FRONTEND_APP_URL")
 
     resp = RedirectResponse(url=frontend_app_url)
-    resp.set_cookie(
-        key="access_token",
-        value=token_str,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
+    set_auth_cookie(resp, token_str)
     return resp
 
-@api_router.post("/auth/login")
-def login(
-    payload: AuthLoginRequest,
-    response: Response,
-    db: Session = Depends(get_db),
-):
-    user = db.query(UserORM).filter(UserORM.email == payload.email).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    cred = db.get(UserCredentialORM, user.id)
-    if not cred or not verify_password(payload.password, cred.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    token = create_access_token({"sub": user.id})
-    resp = JSONResponse({"ok": True})
-    resp.set_cookie(
-        key="access_token",
-        value=token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
-    return resp
-
-@api_router.post("/auth/logout")
-def logout():
-    resp = JSONResponse({"ok": True})
-    resp.delete_cookie("access_token", path="/")
-    return resp
-
+@api_router.get("/debug/google")
+def debug_google():
+    import os
+    return {
+        "GOOGLE_REDIRECT_URI": os.getenv("GOOGLE_REDIRECT_URI"),
+    }
 
 # ============================================================
 
@@ -674,16 +579,39 @@ def logout():
 
 # ============================================================
 
-def get_current_user(request: Request, db: Session) -> Optional[UserORM]:
+def get_current_user(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> UserORM:
     token = request.cookies.get("access_token")
     if not token:
-        return None
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         user_id = payload.get("sub")
-        return db.get(UserORM, user_id)
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not authenticated",
+            )
     except JWTError:
-        return None
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
+    user = db.get(UserORM, user_id)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
+    return user
 
 def require_user(request: Request, db: Session) -> UserORM:
     user = get_current_user(request, db)
@@ -756,13 +684,128 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
     db.refresh(user)
 
     return org
+RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS")
+ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
+@api_router.get("/me")
+def read_me(current_user: UserORM = Depends(get_current_user)):
+    role = getattr(current_user, "role", None)
 
-@api_router.get("/me", response_model=UserOut)
-def me(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    org = get_or_create_org_for_user(db, user)
-    return user_to_dict(user, org=org)
+    email_lower = (current_user.email or "").lower()
+    is_admin = email_lower in ADMIN_EMAILS
+
+    # Only need an invite if:
+    # - we actually configured one, AND
+    # - user has no role yet (hasn't been activated), AND
+    # - they are not an admin
+    needs_invite = bool(INVITE_CODE) and (role is None) and not is_admin
+
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "name": current_user.name,
+        "role": role,
+        "is_admin": is_admin,
+        "needs_invite": needs_invite,
+    }
+
+@api_router.post("/activate", response_model=UserOut)
+def activate_account(
+    payload: ActivateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_current_user(request, db)
+
+    email_lower = (user.email or "").lower()
+    is_admin = email_lower in ADMIN_EMAILS
+
+    # Admins can activate without a code
+    if INVITE_CODE and not is_admin:
+        if not payload.invite_code or payload.invite_code != INVITE_CODE:
+            raise HTTPException(status_code=400, detail="Invalid invite code")
+
+    # Set their role if provided (optional)
+    if payload.role:
+        if ROLE_OPTIONS and payload.role not in ROLE_OPTIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Role must be one of: {', '.join(ROLE_OPTIONS)}",
+            )
+        user.role = payload.role
+    
+    # Mark as activated by setting a default role or flag
+    # This ensures needs_invite becomes false
+    if not user.role:
+        user.role = "Member"  # Default role - just to pass the needs_invite check
+    
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    
+    print(f"✅ User activated: {user.email}, role: {user.role}")
+    
+    return user
+
+class CreateOrgInviteRequest(BaseModel):
+    email: str
+    role: Optional[str] = None
+
+@api_router.post("/org/invites", response_model=dict)
+def create_org_invite(
+    payload: CreateOrgInviteRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    me = require_current_user(request, db)
+    org = get_or_create_org_for_user(db, me)
+
+    # (Later: check me is org.owner_user_id or has admin role.)
+
+    email_norm = payload.email.strip().lower()
+
+    invite = OrgInvite(
+        id=str(uuid.uuid4()),
+        org_id=org.id,
+        email=email_norm,
+        role=payload.role,
+        invited_by_user_id=me.id,
+    )
+    db.add(invite)
+    db.commit()
+    db.refresh(invite)
+
+    # For now we don't send email – we just rely on "sign up with this email"
+    return {"ok": True}
+
+def attach_invited_org_and_role(db: Session, user: UserORM):
+    email_norm = (user.email or "").strip().lower()
+    if not email_norm:
+        return
+
+    invite = (
+        db.query(OrgInvite)
+        .filter(OrgInvite.email == email_norm, OrgInvite.accepted_at.is_(None))
+        .order_by(OrgInvite.created_at.desc())
+        .first()
+    )
+    if not invite:
+        return
+
+    # Attach user to org if they don't have one yet
+    if getattr(user, "org_id", None) is None:
+        user.org_id = invite.org_id
+
+    # Set role if not already set and invite has a role
+    if not getattr(user, "role", None) and invite.role:
+        user.role = invite.role
+
+    invite.accepted_at = datetime.now(timezone.utc)
+
+    db.add(user)
+    db.add(invite)
+    db.commit()
+    db.refresh(user)
 
 def ensure_room_access(
     db: Session,
@@ -1158,7 +1201,7 @@ def create_notification(user_id: str, payload: NotificationCreate, request: Requ
 # -----------------------------
 # GitHub IDE Mock Endpoints
 # -----------------------------
-@api_router.get("/api/github/status")
+@api_router.get("/github/status")
 def github_status():
     return {
         "connected": False,
@@ -1167,7 +1210,7 @@ def github_status():
         "repo_url": None,
     }
 
-@api_router.get("/api/github/repo/files")
+@api_router.get("/github/repo/files")
 def github_list_files(path: str = "", request: Request = None):
     require_user(request, SessionLocal())
     path = path.strip()
@@ -1178,7 +1221,7 @@ def github_list_files(path: str = "", request: Request = None):
         files = [f for f in GITHUB_MOCK_FILES if f["path"].startswith(path)]
     return {"files": files}
 
-@api_router.get("/api/github/repo/file")
+@api_router.get("/github/repo/file")
 def github_get_file(path: str, request: Request = None):
     require_user(request, SessionLocal())
     content = GITHUB_MOCK_CONTENT.get(path, f"# {path}\n\nMock file. Connect GitHub for real content.\n")
@@ -1817,3 +1860,9 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
     summary = completion.choices[0].message.content.strip()
     return {"summary": summary}
+
+@app.on_event("startup")
+def on_startup():
+    Base.metadata.create_all(bind=engine)
+
+app.include_router(api_router)
