@@ -48,33 +48,7 @@ logger.setLevel(logging.INFO)
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # App + CORS
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -88,7 +62,6 @@ origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
     "https://www.parallelos.ai",
-    "https://app.parallelos.ai",
 ]
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -107,12 +80,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=SECRET_KEY,   # same key you already use for JWTs
-    same_site="lax",        # needed for cross-site Google auth
-    https_only=True,         # OK in production, see note below for local dev
-)
+# app.add_middleware(
+#     SessionMiddleware,
+#     secret_key=SECRET_KEY,   # same key you already use for JWTs
+#     same_site="lax",        # needed for cross-site Google auth
+#     https_only=True,         # OK in production, see note below for local dev
+# )
 
 # Allowed user roles (short-term); can override via env
 ROLE_OPTIONS = [
@@ -138,33 +111,7 @@ GITHUB_MOCK_CONTENT = {
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Models + classes
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -215,33 +162,7 @@ class NotificationCreate(BaseModel):
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Utilities
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -459,33 +380,7 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 # ============================================================
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Auth shit
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -510,16 +405,20 @@ def set_auth_cookie(resp: JSONResponse, token: str) -> None:
         key="access_token",
         value=token,
         httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="none",
+        secure=True,  # Changed: Always True in production
+        samesite="none",  # Keep as "none" for cross-origin
         max_age=60 * 60 * 24 * 7,
         path="/",
+        domain=".parallelos.ai",  # NEW: Add this line!
     )
 
 def clear_auth_cookie(resp: Response):
     resp.delete_cookie(
         key=AUTH_COOKIE_NAME,
         path="/",
+        domain=".parallelos.ai",  # NEW: Add this line!
+        samesite="none",
+        secure=True,
     )
 
 @api_router.post("/auth/register", response_model=UserOut)
