@@ -100,6 +100,9 @@ class AgentProfile(Base):
     owner = relationship("User", back_populates="agents")
     memories = relationship("MemoryRecord", back_populates="agent")
 
+class Permissions(BaseModel):
+    frontend: bool = True
+    backend: bool = True
 
 # ---------------------------
 # ROOMS
@@ -267,7 +270,7 @@ class UserOut(BaseModel):
     # optional but nice so frontend can show it:
     role: Optional[str] = None  
 
-    permissions = Column(JSON, default=dict)
+    permissions: Optional[Permissions] = None
 
     class Config:
         from_attributes = True
@@ -389,6 +392,3 @@ class CreateOrgInviteRequest(BaseModel):
     email: str
     role: Optional[str] = None
 
-class Permissions(BaseModel):
-    frontend: bool = True
-    backend: bool = True
