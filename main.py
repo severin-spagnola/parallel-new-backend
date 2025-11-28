@@ -684,7 +684,8 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
     db.refresh(user)
 
     return org
-RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS")
+
+RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS") or ""
 ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
 @api_router.get("/me")
