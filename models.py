@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from database import Base
 from pydantic import BaseModel, EmailStr
 from typing import List, Optional
+from sqlalchemy import UniqueConstraint
 
 from sqlalchemy import (
     Column, DateTime, Float, ForeignKey, String, Text, JSON,
@@ -27,6 +28,7 @@ class User(Base):
     inbox_tasks = relationship("InboxTask", back_populates="user")
     credentials = relationship("UserCredential", back_populates="user", uselist=False)
     sentiments = relationship("UserSentiment", back_populates="user")
+    room_memberships = relationship("RoomMember", back_populates="user")
 
 # ---------------------------
 # USER CREDENTIALS
@@ -117,6 +119,7 @@ class Room(Base):
     org = relationship("Organization", back_populates="rooms")
     messages = relationship("Message", back_populates="room")
     memories = relationship("MemoryRecord", back_populates="room")
+    members = relationship("RoomMember", back_populates="room", cascade="all, delete-orphan")
 
 class RoomOut(BaseModel):
     id: str
@@ -127,6 +130,55 @@ class RoomOut(BaseModel):
     
     class Config:
         from_attributes = True
+
+class RoomMember(Base):
+    __tablename__ = "room_members"
+
+    id = Column(String, primary_key=True, index=True)
+    room_id = Column(String, ForeignKey("rooms.id"), nullable=False, index=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    role_in_room = Column(String, nullable=True)
+    joined_at = Column(DateTime, default=datetime.now(timezone.utc))
+
+    room = relationship("Room", back_populates="members")
+    user = relationship("User", back_populates="room_memberships")
+
+    __table_args__ = (
+        UniqueConstraint("room_id", "user_id", name="unique_room_user"),
+    )
+
+class RoomMemberOut(BaseModel):
+    id: str
+    room_id: str
+    user_id: str
+    role_in_room: Optional[str] = None
+    joined_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class RoomMemberCreate(BaseModel):
+    room_id: str
+    user_id: str
+    role_in_room: Optional[str] = None
+
+class RoomWithMembers(BaseModel):
+    id: str
+    name: str
+    created_at: str
+    member_count: int
+    members: List[RoomMemberOut] = []
+
+    class Config:
+        from_attributes = True
+
+class UserWithRooms(BaseModel):
+    id: str
+    name: str
+    email: str
+    role: Optional[str] = None
+    permissions: Optional["Permissions"] = None
+    rooms: List[str] = []
 
 # ---------------------------
 # MESSAGES
@@ -375,4 +427,3 @@ class OrgInvite(Base):
 class CreateOrgInviteRequest(BaseModel):
     email: str
     role: Optional[str] = None
-

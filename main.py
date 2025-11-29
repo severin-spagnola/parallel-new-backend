@@ -29,12 +29,28 @@ from models import (
     MemoryRecord as MemoryORM,
     AgentProfile as AgentORM,
     Task as TaskORM,
-)
-from models import (
-    CreateUserRequest, AuthLoginRequest, InboxCreateRequest, NotificationOut,
-    RoleUpdate, TaskIn, TaskOut, TaskUpdate, CreateRoomRequest, CreateRoomResponse,
-    MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut, ActivateRequest,
-    OrgInvite, Permissions, RoomOut
+    RoomMember as RoomMemberORM,
+    CreateUserRequest,
+    AuthLoginRequest,
+    InboxCreateRequest,
+    NotificationOut,
+    RoleUpdate,
+    TaskIn,
+    TaskOut,
+    TaskUpdate,
+    CreateRoomRequest,
+    CreateRoomResponse,
+    MemoryQueryRequest,
+    MessageOut,
+    OrgOut,
+    OrgMemberOut,
+    UserOut,
+    ActivateRequest,
+    OrgInvite,
+    Permissions,
+    RoomOut,
+    RoomMemberOut,
+    RoomMemberCreate,
 )
 
 from openai import OpenAI
@@ -839,6 +855,16 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
         created_at=datetime.now(timezone.utc),
     )
     db.add(room)
+    db.flush()  # get room.id without full commit
+
+    membership = RoomMemberORM(
+        id=str(uuid.uuid4()),
+        room_id=room.id,
+        user_id=user.id,
+        role_in_room="creator",
+    )
+    db.add(membership)
+
     db.commit()
     db.refresh(room)
 
@@ -1825,42 +1851,50 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
 
 
-@api_router.get("/rooms", response_model=List[RoomOut])  # Use the model
+@api_router.get("/rooms", response_model=List[RoomOut])
 async def list_rooms(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """List all rooms in the current user's organization."""
+    """List all rooms the current user is a member of."""
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    
-    org = db.query(OrganizationORM).filter(
-        OrganizationORM.owner_user_id == current_user.id
-    ).first()
-    
-    if not org:
+
+    memberships = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.user_id == current_user.id)
+        .all()
+    )
+    room_ids = [m.room_id for m in memberships]
+
+    if not room_ids:
         return []
-    
-    rooms = db.query(RoomORM).filter(
-        RoomORM.org_id == org.id
-    ).order_by(RoomORM.created_at.desc()).all()
-    
+
+    rooms = (
+        db.query(RoomORM)
+        .filter(RoomORM.id.in_(room_ids))
+        .order_by(RoomORM.created_at.desc())
+        .all()
+    )
+
     room_list = []
     for room in rooms:
-        message_count = db.query(MessageORM).filter(
-            MessageORM.room_id == room.id
-        ).count()
-        
+        message_count = (
+            db.query(MessageORM)
+            .filter(MessageORM.room_id == room.id)
+            .count()
+        )
+
         room_list.append(
-            RoomOut(  # Use the Pydantic model
+            RoomOut(
                 id=room.id,
                 name=room.name,
-                created_at=room.created_at.isoformat(),
+                created_at=room.created_at.isoformat() if room.created_at else "",
                 message_count=message_count,
                 project_summary=room.project_summary or "",
             )
         )
-    
+
     return room_list
 
 @api_router.delete("/rooms/{room_id}", status_code=204, response_model=None)  # ✅ Add this
@@ -1900,6 +1934,130 @@ async def delete_room(
     db.commit()
     
     return None
+
+@api_router.post("/rooms/{room_id}/members", response_model=RoomMemberOut)
+def add_room_member(
+    room_id: str,
+    payload: RoomMemberCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    permissions = getattr(current_user, "permissions", {}) or {}
+    if not permissions.get("backend"):
+        raise HTTPException(status_code=403, detail="Only managers can add members")
+
+    room = db.query(RoomORM).filter(RoomORM.id == room_id).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    exists = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room_id, RoomMemberORM.user_id == payload.user_id)
+        .first()
+    )
+    if exists:
+        raise HTTPException(status_code=400, detail="User already in room")
+
+    membership = RoomMemberORM(
+        id=str(uuid.uuid4()),
+        room_id=room_id,
+        user_id=payload.user_id,
+        role_in_room=payload.role_in_room,
+    )
+    db.add(membership)
+    db.commit()
+    db.refresh(membership)
+    return membership
+
+@api_router.delete("/rooms/{room_id}/members/{user_id}", status_code=204)
+def remove_room_member(
+    room_id: str,
+    user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    permissions = getattr(current_user, "permissions", {}) or {}
+    if not permissions.get("backend"):
+        raise HTTPException(status_code=403, detail="Only managers can remove members")
+
+    membership = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room_id, RoomMemberORM.user_id == user_id)
+        .first()
+    )
+    if not membership:
+        raise HTTPException(status_code=404, detail="Membership not found")
+
+    db.delete(membership)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+@api_router.get("/rooms/{room_id}/members", response_model=List[RoomMemberOut])
+def get_room_members(
+    room_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    is_member = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room_id, RoomMemberORM.user_id == current_user.id)
+        .first()
+    )
+    if not is_member:
+        raise HTTPException(status_code=403, detail="Not a member of this room")
+
+    members = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room_id)
+        .all()
+    )
+    return members
+
+@api_router.get("/users/{user_id}/rooms", response_model=List[str])
+def get_user_rooms(
+    user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    permissions = getattr(current_user, "permissions", {}) or {}
+
+    if current_user.id != user_id and not permissions.get("backend"):
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    memberships = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.user_id == user_id)
+        .all()
+    )
+    return [m.room_id for m in memberships]
+
+@api_router.put("/users/{user_id}/rooms")
+def update_user_rooms(
+    user_id: str,
+    room_ids: List[str],
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    permissions = getattr(current_user, "permissions", {}) or {}
+    if not permissions.get("backend"):
+        raise HTTPException(status_code=403, detail="Only managers can update memberships")
+
+    db.query(RoomMemberORM).filter(RoomMemberORM.user_id == user_id).delete()
+
+    for room_id in room_ids:
+        membership = RoomMemberORM(
+            id=str(uuid.uuid4()),
+            room_id=room_id,
+            user_id=user_id,
+        )
+        db.add(membership)
+
+    db.commit()
+    return {"message": "Rooms updated successfully"}
 
 @api_router.patch("/users/{user_id}/permissions", response_model=UserOut)
 def update_user_permissions(
