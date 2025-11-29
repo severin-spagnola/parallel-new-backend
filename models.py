@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+from database import Base
+from pydantic import BaseModel, EmailStr
 from typing import List, Optional
 
 from sqlalchemy import (
@@ -6,16 +8,6 @@ from sqlalchemy import (
     Integer, Boolean
 )
 from sqlalchemy.orm import relationship
-
-from database import Base
-
-from pydantic import BaseModel, EmailStr
-from typing import Optional
-from datetime import datetime
-
-# ---------------------------
-# USERS
-# ---------------------------
 
 class User(Base):
     __tablename__ = "users"
@@ -244,23 +236,6 @@ class EventLog(Base):
     event_type = Column(String, nullable=False)
     detail = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.now(timezone.utc), index=True)
-
-
-# ---------------------------
-# ORG INVITATIONS
-# ---------------------------
-
-# class OrgInvite(Base):
-#     __tablename__ = "org_invites"
-
-#     id = Column(String, primary_key=True, index=True)
-#     org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
-#     email = Column(String, nullable=False)
-#     token = Column(String, unique=True, nullable=False)
-#     created_at = Column(DateTime, default=datetime.now(timezone.utc))
-#     accepted_at = Column(DateTime, nullable=True)
-
-#     org = relationship("Organization", back_populates="invites")
 
 class OrgMemberOut(BaseModel):
     id: str

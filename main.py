@@ -548,35 +548,7 @@ def debug_google():
 
 # ============================================================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # Current user
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 # ============================================================
 
@@ -690,7 +662,7 @@ RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS") or ""
 ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
 @api_router.get("/me")
-def read_me(current_user: UserORM = Depends(get_current_user)):
+def read_me(current_user: User = Depends(get_current_user)):
     role = getattr(current_user, "role", None)
 
     email_lower = (current_user.email or "").lower()
@@ -1307,20 +1279,6 @@ def update_task(task_id: str, payload: TaskUpdate, request: Request, db: Session
     db.refresh(task)
     return task
 
-def get_current_user(request: Request, db: Session) -> Optional[UserORM]:
-    token = request.cookies.get("access_token")
-    if not token:
-        return None
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        if not user_id:
-            return None
-    except JWTError:
-        return None
-    return db.get(UserORM, user_id)
-
-
 def require_current_user(request: Request, db: Session) -> UserORM:
     """
     Fetch the currently authenticated user from the JWT cookie.
@@ -1866,18 +1824,6 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-from typing import List
 
 @api_router.get("/rooms", response_model=List[RoomOut])  # Use the model
 async def list_rooms(
