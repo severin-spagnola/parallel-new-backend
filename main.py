@@ -1877,9 +1877,8 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
 
 
-# Add this after your existing room endpoints (around line 400-500)
 
-@api_router.get("/rooms")
+@api_router.get("/rooms", response_model=List[dict])  # ✅ Add this
 async def list_rooms(
     current_user: UserORM = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -1918,11 +1917,12 @@ async def list_rooms(
     
     return room_list
 
-@api_router.delete("/rooms/{room_id}", status_code=204)
+
+@api_router.delete("/rooms/{room_id}", status_code=204, response_model=None)  # ✅ Add this
 async def delete_room(
     room_id: str,
-    current_user: UserORM = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    current_user: UserORM = Depends(get_current_user),  # Keep as UserORM
+    db: Session = Depends(get_db)  # Keep this!
 ):
     """Delete a room. Only org owner can delete rooms."""
     if not current_user:
@@ -1961,7 +1961,7 @@ def update_user_permissions(
     user_id: str,
     payload: Permissions,
     request: Request,
-    db: Session = Depends(get_db),
+    db = Depends(get_db),
 ):
     # 1) Auth: use your existing helper
     current_user = require_user(request, db)
