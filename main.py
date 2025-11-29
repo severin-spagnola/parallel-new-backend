@@ -18,6 +18,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from database import SessionLocal, Base, engine
 from models import (
+    User,
     User as UserORM,
     UserCredential as UserCredentialORM,
     Organization as OrganizationORM,
@@ -582,7 +583,7 @@ def debug_google():
 def get_current_user(
     request: Request,
     db: Session = Depends(get_db),
-) -> UserORM:
+) -> User:
     token = request.cookies.get("access_token")
     if not token:
         raise HTTPException(
@@ -1880,7 +1881,7 @@ from typing import List
 
 @api_router.get("/rooms", response_model=List[RoomOut])  # Use the model
 async def list_rooms(
-    current_user: UserORM = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """List all rooms in the current user's organization."""
@@ -1919,7 +1920,7 @@ async def list_rooms(
 @api_router.delete("/rooms/{room_id}", status_code=204, response_model=None)  # ✅ Add this
 async def delete_room(
     room_id: str,
-    current_user: UserORM = Depends(get_current_user),  # Keep as UserORM
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)  # Keep this!
 ):
     """Delete a room. Only org owner can delete rooms."""
