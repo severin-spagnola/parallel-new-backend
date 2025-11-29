@@ -126,6 +126,15 @@ class Room(Base):
     messages = relationship("Message", back_populates="room")
     memories = relationship("MemoryRecord", back_populates="room")
 
+class RoomOut(BaseModel):
+    id: str
+    name: str
+    created_at: str
+    message_count: int
+    project_summary: str
+    
+    class Config:
+        from_attributes = True
 
 # ---------------------------
 # MESSAGES

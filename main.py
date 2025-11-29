@@ -33,7 +33,7 @@ from models import (
     CreateUserRequest, AuthLoginRequest, InboxCreateRequest, NotificationOut,
     RoleUpdate, TaskIn, TaskOut, TaskUpdate, CreateRoomRequest, CreateRoomResponse,
     MemoryQueryRequest, MessageOut, OrgOut, OrgMemberOut, UserOut, ActivateRequest,
-    OrgInvite, Permissions
+    OrgInvite, Permissions, RoomOut
 )
 
 from openai import OpenAI
@@ -1876,9 +1876,9 @@ def daily_brief(request: Request, db: Session = Depends(get_db)):
 
 
 
+from typing import List
 
-
-@api_router.get("/rooms", response_model=List[dict])  # ✅ Add this
+@api_router.get("/rooms", response_model=List[RoomOut])  # Use the model
 async def list_rooms(
     current_user: UserORM = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -1887,7 +1887,6 @@ async def list_rooms(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
-    # Find user's org
     org = db.query(OrganizationORM).filter(
         OrganizationORM.owner_user_id == current_user.id
     ).first()
@@ -1895,28 +1894,27 @@ async def list_rooms(
     if not org:
         return []
     
-    # Fetch all rooms in this org
     rooms = db.query(RoomORM).filter(
         RoomORM.org_id == org.id
     ).order_by(RoomORM.created_at.desc()).all()
     
-    # Build response with message counts
     room_list = []
     for room in rooms:
         message_count = db.query(MessageORM).filter(
             MessageORM.room_id == room.id
         ).count()
         
-        room_list.append({
-            "id": room.id,
-            "name": room.name,
-            "created_at": room.created_at.isoformat(),
-            "message_count": message_count,
-            "project_summary": room.project_summary or "",
-        })
+        room_list.append(
+            RoomOut(  # Use the Pydantic model
+                id=room.id,
+                name=room.name,
+                created_at=room.created_at.isoformat(),
+                message_count=message_count,
+                project_summary=room.project_summary or "",
+            )
+        )
     
     return room_list
-
 
 @api_router.delete("/rooms/{room_id}", status_code=204, response_model=None)  # ✅ Add this
 async def delete_room(
