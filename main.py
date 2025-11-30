@@ -535,8 +535,6 @@ async def google_callback(
         db.commit()
         db.refresh(user)
 
-    attach_invited_org_and_role(db, user)
-
     token_str = create_access_token({"sub": user.id})
     frontend_app_url = os.getenv("FRONTEND_APP_URL")
 
