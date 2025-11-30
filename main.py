@@ -541,6 +541,12 @@ async def google_callback(
         db.commit()
         db.refresh(user)
 
+    print("🔍 DEBUG - User after Google auth:")
+    print(f"   Email: {user.email}")
+    print(f"   Org ID: {getattr(user, 'org_id', None)}")
+    print(f"   Permissions: {getattr(user, 'permissions', None)}")
+    print(f"   Is Admin: {user.email.lower() in {e.lower() for e in ADMIN_EMAILS}}")
+
     try:
         ensure_admin_org(db, user)
     except Exception:
@@ -735,7 +741,7 @@ def read_me(current_user: User = Depends(get_current_user), db: Session = Depend
 
     needs_invite = getattr(current_user, "org_id", None) is None
 
-    return {
+    response = {
         "id": current_user.id,
         "email": current_user.email,
         "name": current_user.name,
@@ -743,6 +749,12 @@ def read_me(current_user: User = Depends(get_current_user), db: Session = Depend
         "is_admin": is_admin,
         "needs_invite": needs_invite,
     }
+
+    print("🔍 /api/me called for:", current_user.email)
+    print("   Org ID in DB:", getattr(current_user, "org_id", None))
+    print("   Org ID in response:", response.get("org_id"))
+
+    return response
 
 @api_router.post("/org/join")
 def join_organization(
