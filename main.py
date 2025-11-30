@@ -46,7 +46,6 @@ from models import (
     OrgMemberOut,
     UserOut,
     ActivateRequest,
-    OrgInvite,
     Permissions,
     RoomOut,
     RoomMemberOut,
@@ -404,7 +403,6 @@ def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
 
 # ============================================================
 
-from config import INVITE_CODE
 from fastapi.encoders import jsonable_encoder
 
 AUTH_COOKIE_NAME = "access_token"
@@ -442,30 +440,12 @@ def clear_auth_cookie(resp: Response):
 
 @api_router.post("/auth/register", response_model=UserOut)
 def register(payload: CreateUserRequest, db: Session = Depends(get_db)):
-    email_lower = (payload.email or "").lower()
-    is_admin = email_lower in ADMIN_EMAILS
-
-    invite = None
-    if not is_admin:
-        if not payload.invite_code:
-            raise HTTPException(
-                status_code=400,
-                detail="Invite code required.",
-            )
-        invite = (
-            db.query(OrgInvite)
-            .filter(OrgInvite.token == payload.invite_code, OrgInvite.accepted_at.is_(None))
-            .first()
-        )
-        if not invite:
-            raise HTTPException(status_code=400, detail="Invalid or used invite code.")
-
     # Unique email
     exists = db.query(UserORM).filter(UserORM.email == payload.email).first()
     if exists:
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    role = payload.role or (invite.role if invite else None)
+    role = payload.role
     user = UserORM(
         id=str(uuid.uuid4()),
         email=payload.email,
@@ -481,13 +461,6 @@ def register(payload: CreateUserRequest, db: Session = Depends(get_db)):
 
     db.add(user)
     db.add(cred)
-
-    if invite:
-        # Attach user to invite's org if attribute exists on model
-        if hasattr(user, "org_id"):
-            user.org_id = invite.org_id
-        invite.accepted_at = datetime.now(timezone.utc)
-        db.add(invite)
 
     db.commit()
     db.refresh(user)
@@ -672,6 +645,7 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
         id=str(uuid.uuid4()),
         name="Parallel Dev Org",
         owner_user_id=user.id,
+        invite_code=secrets.token_urlsafe(12),
         created_at=datetime.now(timezone.utc),
     )
     db.add(org)
@@ -700,11 +674,7 @@ def read_me(current_user: User = Depends(get_current_user)):
     email_lower = (current_user.email or "").lower()
     is_admin = email_lower in ADMIN_EMAILS
 
-    # Only need an invite if:
-    # - we actually configured one, AND
-    # - user has no role yet (hasn't been activated), AND
-    # - they are not an admin
-    needs_invite = bool(INVITE_CODE) and (role is None) and not is_admin
+    needs_invite = getattr(current_user, "org_id", None) is None
 
     return {
         "id": current_user.id,
@@ -715,6 +685,41 @@ def read_me(current_user: User = Depends(get_current_user)):
         "needs_invite": needs_invite,
     }
 
+@api_router.post("/org/join")
+def join_organization(
+    payload: dict,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+
+    code = (payload or {}).get("invite_code")
+    if not code:
+        raise HTTPException(status_code=400, detail="invite_code is required")
+
+    org = (
+        db.query(OrganizationORM)
+        .filter(OrganizationORM.invite_code == code)
+        .first()
+    )
+    if not org:
+        raise HTTPException(status_code=404, detail="Invalid invite code")
+
+    if getattr(current_user, "org_id", None):
+        raise HTTPException(status_code=400, detail="Already in an organization")
+
+    current_user.org_id = org.id
+
+    user_count = db.query(UserORM).filter(UserORM.org_id == org.id).count()
+    if user_count == 0:
+        current_user.permissions = {"frontend": True, "backend": True}
+
+    db.add(current_user)
+    db.commit()
+    db.refresh(current_user)
+
+    return {"org_id": org.id, "org_name": org.name}
+
 @api_router.post("/activate", response_model=UserOut)
 def activate_account(
     payload: ActivateRequest,
@@ -722,14 +727,6 @@ def activate_account(
     db: Session = Depends(get_db),
 ):
     user = require_current_user(request, db)
-
-    email_lower = (user.email or "").lower()
-    is_admin = email_lower in ADMIN_EMAILS
-
-    # Admins can activate without a code
-    if INVITE_CODE and not is_admin:
-        if not payload.invite_code or payload.invite_code != INVITE_CODE:
-            raise HTTPException(status_code=400, detail="Invalid invite code")
 
     # Set their role if provided (optional)
     if payload.role:
@@ -752,109 +749,6 @@ def activate_account(
     print(f"✅ User activated: {user.email}, role: {user.role}")
     
     return user
-
-class CreateOrgInviteRequest(BaseModel):
-    email: str
-    role: Optional[str] = None
-
-@api_router.post("/org/invites", response_model=dict)
-def create_org_invite(
-    payload: CreateOrgInviteRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    me = require_current_user(request, db)
-    org = get_or_create_org_for_user(db, me)
-
-    # (Later: check me is org.owner_user_id or has admin role.)
-
-    email_norm = payload.email.strip().lower()
-
-    invite = OrgInvite(
-        id=str(uuid.uuid4()),
-        org_id=org.id,
-        email=email_norm,
-        role=payload.role,
-        invited_by_user_id=me.id,
-    )
-    db.add(invite)
-    db.commit()
-    db.refresh(invite)
-
-    # For now we don't send email – we just rely on "sign up with this email"
-    return {"ok": True}
-
-@api_router.post("/org/invites/generate")
-def generate_org_invite(
-    email: Optional[str] = None,
-    role: Optional[str] = None,
-    request: Request = None,
-    db: Session = Depends(get_db),
-):
-    current_user = require_user(request, db)
-    permissions = getattr(current_user, "permissions", {}) or {}
-    if not permissions.get("backend"):
-        raise HTTPException(status_code=403, detail="Only managers can generate invites")
-
-    org = (
-        db.query(OrganizationORM)
-        .filter(OrganizationORM.owner_user_id == current_user.id)
-        .first()
-    )
-    if not org:
-        raise HTTPException(status_code=404, detail="Organization not found")
-
-    token = secrets.token_urlsafe(16)
-    invite = OrgInvite(
-        id=str(uuid.uuid4()),
-        org_id=org.id,
-        email=email or "",
-        token=token,
-        role=role,
-        invited_by_user_id=current_user.id,
-        created_at=datetime.now(timezone.utc),
-    )
-
-    db.add(invite)
-    db.commit()
-    db.refresh(invite)
-
-    return {
-        "invite_code": token,
-        "org_id": org.id,
-        "org_name": org.name,
-        "email": email or "Anyone can use this code",
-        "role": role,
-    }
-
-def attach_invited_org_and_role(db: Session, user: UserORM):
-    email_norm = (user.email or "").strip().lower()
-    if not email_norm:
-        return
-
-    invite = (
-        db.query(OrgInvite)
-        .filter(OrgInvite.email == email_norm, OrgInvite.accepted_at.is_(None))
-        .order_by(OrgInvite.created_at.desc())
-        .first()
-    )
-    if not invite:
-        return
-
-    # Attach user to org if they don't have one yet
-    if getattr(user, "org_id", None) is None:
-        user.org_id = invite.org_id
-
-    # Set role if not already set and invite has a role
-    if not getattr(user, "role", None) and invite.role:
-        user.role = invite.role
-
-    invite.accepted_at = datetime.now(timezone.utc)
-
-    db.add(user)
-    db.add(invite)
-    db.commit()
-    db.refresh(user)
 
 def ensure_room_access(
     db: Session,
@@ -1314,6 +1208,63 @@ def update_user_role(user_id: str, payload: RoleUpdate, request: Request, db: Se
     db.commit()
     db.refresh(user)
     return user
+
+@api_router.get("/admin/orgs")
+def list_organizations(
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    current_user = require_user(request, db)
+    
+    # Only platform admins
+    if current_user.email not in ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="Admin only")
+    
+    orgs = db.query(OrganizationORM).all()
+    
+    return [
+        {
+            "id": org.id,
+            "name": org.name,
+            "invite_code": org.invite_code,
+            "created_at": org.created_at.isoformat() if org.created_at else None
+        }
+        for org in orgs
+    ]
+
+@api_router.post("/admin/orgs/create")
+def create_organization(
+    payload: dict,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    email_lower = (current_user.email or "").lower()
+    if email_lower not in ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="Admin only")
+
+    name = (payload or {}).get("name")
+    if not name:
+        raise HTTPException(status_code=400, detail="Organization name is required")
+
+    invite_code = secrets.token_urlsafe(12)
+
+    org = OrganizationORM(
+        id=str(uuid.uuid4()),
+        name=name,
+        invite_code=invite_code,
+        owner_user_id=None,
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(org)
+    db.commit()
+    db.refresh(org)
+
+    return {
+        "org_id": org.id,
+        "name": org.name,
+        "invite_code": invite_code,
+    }
 
 @api_router.get("/tasks", response_model=List[TaskOut])
 def list_tasks(request: Request, db: Session = Depends(get_db)):
@@ -2172,55 +2123,6 @@ def update_user_permissions(
 
     # 5) Return in the same shape as /me / /team
     return user_to_dict(user)
-
-@api_router.post("/org/invites/generate")
-def generate_org_invite(
-    email: Optional[str] = None,
-    role: Optional[str] = None,
-    request: Request = None,
-    db: Session = Depends(get_db)
-):
-    current_user = require_user(request, db)
-    
-    # Only managers can generate invites
-    if not current_user.permissions.get("backend"):
-        raise HTTPException(status_code=403, detail="Only managers can generate invites")
-    
-    # Get manager's org
-    org = db.query(OrganizationORM).filter(
-        OrganizationORM.owner_user_id == current_user.id
-    ).first()
-    
-    if not org:
-        raise HTTPException(status_code=404, detail="Organization not found")
-    
-    # Generate unique token
-    token = secrets.token_urlsafe(16)
-    
-    # Create invite
-    invite = OrgInvite(
-        id=str(uuid.uuid4()),
-        org_id=org.id,
-        email=email or "",
-        token=token,
-        role=role,
-        invited_by_user_id=current_user.id,
-        created_at=datetime.now(timezone.utc)
-    )
-    
-    db.add(invite)
-    db.commit()
-    db.refresh(invite)
-    
-    return {
-        "invite_code": token,
-        "org_id": org.id,
-        "org_name": org.name,
-        "email": email or "Anyone can use this code",
-        "role": role
-    }
-
-
 
 @app.on_event("startup")
 def on_startup():

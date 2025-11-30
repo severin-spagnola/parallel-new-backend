@@ -17,6 +17,7 @@ class User(Base):
     email = Column(String, unique=True, index=True, nullable=False)
     name = Column(String, nullable=False)
     role = Column(String, nullable=True)
+    org_id = Column(String, ForeignKey("organizations.id"), nullable=True)
 
     preferences = Column(JSON, default=dict)
     permissions = Column(JSON, default=dict)  # ✅ DB field
@@ -69,7 +70,8 @@ class Organization(Base):
 
     id = Column(String, primary_key=True, index=True)
     name = Column(String, nullable=False)
-    owner_user_id = Column(String, ForeignKey("users.id"), nullable=False)
+    owner_user_id = Column(String, ForeignKey("users.id"), nullable=True)
+    invite_code = Column(String, unique=True, nullable=True)
     created_at = Column(DateTime, default=datetime.now(timezone.utc))
 
     # relationships
