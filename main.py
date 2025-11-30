@@ -726,7 +726,7 @@ def ensure_admin_org(db: Session, user: UserORM) -> None:
     db.add(membership)
 
     db.commit()
-    db.refresh(user)
+    db.refresh(user) #FIN
 
 @api_router.get("/me")
 def read_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
