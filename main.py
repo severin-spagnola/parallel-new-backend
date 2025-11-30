@@ -665,12 +665,62 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
 RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS") or ""
 ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
+def ensure_admin_org(db: Session, user: UserORM) -> None:
+    email_lower = (user.email or "").lower()
+    if email_lower not in ADMIN_EMAILS:
+        return
+    if getattr(user, "org_id", None):
+        return
+
+    org = OrganizationORM(
+        id=str(uuid.uuid4()),
+        name=f"{user.name or user.email}'s Organization",
+        invite_code=secrets.token_urlsafe(12),
+        owner_user_id=user.id,
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(org)
+    db.flush()  # get org.id
+
+    # ensure admin permissions
+    perms = (getattr(user, "permissions", None) or {}).copy()
+    perms.update({"frontend": True, "backend": True})
+    user.permissions = perms
+    user.org_id = org.id
+    db.add(user)
+
+    team_room = RoomORM(
+        id=str(uuid.uuid4()),
+        org_id=org.id,
+        name="team",
+        project_summary="",
+        memory_summary="",
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(team_room)
+    db.flush()
+
+    membership = RoomMemberORM(
+        id=str(uuid.uuid4()),
+        room_id=team_room.id,
+        user_id=user.id,
+        role_in_room="owner",
+    )
+    db.add(membership)
+
+    db.commit()
+    db.refresh(user)
+
+
 @api_router.get("/me")
-def read_me(current_user: User = Depends(get_current_user)):
+def read_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     role = getattr(current_user, "role", None)
 
     email_lower = (current_user.email or "").lower()
     is_admin = email_lower in ADMIN_EMAILS
+
+    # Auto-provision org for platform admins to bypass join gate
+    ensure_admin_org(db, current_user)
 
     needs_invite = getattr(current_user, "org_id", None) is None
 
