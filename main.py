@@ -14,7 +14,7 @@ from authlib.integrations.starlette_client import OAuth
 from starlette.requests import Request as StarletteRequest
 
 from starlette.middleware.sessions import SessionMiddleware
-import secrets
+import httpx
 
 from database import SessionLocal, Base, engine
 from models import (
@@ -30,6 +30,8 @@ from models import (
     AgentProfile as AgentORM,
     Task as TaskORM,
     RoomMember as RoomMemberORM,
+    ExternalAccount as ExternalAccountORM,
+    DailyBrief as DailyBriefORM,
     CreateUserRequest,
     AuthLoginRequest,
     InboxCreateRequest,
@@ -55,6 +57,7 @@ from models import (
 from openai import OpenAI
 from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
 from dotenv import load_dotenv
+from urllib.parse import urlencode
 
 load_dotenv()
 
@@ -195,6 +198,11 @@ def get_db():
 from textwrap import dedent
 
 MAX_CONTEXT_MESSAGES = 30  # last 30 messages per room
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+ALLOWED_INTEGRATION_PROVIDERS = {"google_gmail", "google_calendar"}
 
 def build_system_context(db: Session, room: RoomORM) -> str:
     """
@@ -242,6 +250,88 @@ def build_system_context(db: Session, room: RoomORM) -> str:
     ).strip()
 
     return ctx
+
+
+def upsert_external_account(
+    db: Session,
+    user_id: str,
+    provider: str,
+    access_token: str,
+    refresh_token: Optional[str],
+    expires_at: Optional[datetime],
+    scopes: List[str],
+) -> ExternalAccountORM:
+    acct = (
+        db.query(ExternalAccountORM)
+        .filter(
+            ExternalAccountORM.user_id == user_id,
+            ExternalAccountORM.provider == provider,
+        )
+        .first()
+    )
+    now = datetime.now(timezone.utc)
+    if not acct:
+        acct = ExternalAccountORM(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            provider=provider,
+            created_at=now,
+        )
+        db.add(acct)
+
+    acct.access_token = access_token
+    acct.refresh_token = refresh_token
+    acct.expires_at = expires_at
+    acct.scopes = scopes or []
+    acct.updated_at = now
+    db.commit()
+    db.refresh(acct)
+    return acct
+
+
+def get_valid_access_token(
+    db: Session, user_id: str, provider: str
+) -> Optional[str]:
+    acct = (
+        db.query(ExternalAccountORM)
+        .filter(
+            ExternalAccountORM.user_id == user_id,
+            ExternalAccountORM.provider == provider,
+        )
+        .first()
+    )
+    if not acct:
+        return None
+    now = datetime.now(timezone.utc)
+    if acct.expires_at and acct.expires_at > now:
+        return acct.access_token
+
+    if not acct.refresh_token:
+        return None
+
+    data = {
+        "client_id": os.getenv("GOOGLE_CLIENT_ID"),
+        "client_secret": os.getenv("GOOGLE_CLIENT_SECRET"),
+        "grant_type": "refresh_token",
+        "refresh_token": acct.refresh_token,
+    }
+    resp = httpx.post(GOOGLE_TOKEN_URL, data=data, timeout=10)
+    if resp.status_code != 200:
+        # refresh failed; invalidate tokens
+        acct.access_token = None
+        acct.expires_at = None
+        db.add(acct)
+        db.commit()
+        return None
+    payload = resp.json()
+    expires_in = payload.get("expires_in", 0)
+    acct.access_token = payload.get("access_token")
+    acct.expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+    acct.updated_at = datetime.now(timezone.utc)
+    db.add(acct)
+    db.commit()
+    db.refresh(acct)
+    return acct.access_token
 
 import inspect
 
@@ -1284,28 +1374,43 @@ def update_user_role(user_id: str, payload: RoleUpdate, request: Request, db: Se
     db.refresh(user)
     return user
 
+def require_platform_admin(user: UserORM) -> None:
+    email_lower = (user.email or "").lower()
+    admin_set = {e.strip().lower() for e in ADMIN_EMAILS}
+    if email_lower not in admin_set:
+        raise HTTPException(status_code=403, detail="Admin only")
+
+
 @api_router.get("/admin/orgs")
 def list_organizations(
     request: Request,
     db: Session = Depends(get_db)
 ):
     current_user = require_user(request, db)
-    
-    # Only platform admins
-    if current_user.email not in ADMIN_EMAILS:
-        raise HTTPException(status_code=403, detail="Admin only")
-    
+    require_platform_admin(current_user)
+
     orgs = db.query(OrganizationORM).all()
-    
-    return [
-        {
-            "id": org.id,
-            "name": org.name,
-            "invite_code": org.invite_code,
-            "created_at": org.created_at.isoformat() if org.created_at else None
-        }
-        for org in orgs
-    ]
+
+    results = []
+    for org in orgs:
+        owner_email = None
+        if org.owner_user_id:
+            owner = db.query(UserORM).filter(UserORM.id == org.owner_user_id).first()
+            owner_email = owner.email if owner else None
+
+        results.append(
+            {
+                "id": org.id,
+                "name": org.name,
+                "owner_user_id": org.owner_user_id,
+                "owner_email": owner_email,
+                "invite_code": org.invite_code,
+                "created_at": org.created_at.isoformat() if org.created_at else None,
+            }
+        )
+
+    return results
+
 
 @api_router.post("/admin/orgs/create")
 def create_organization(
@@ -1314,15 +1419,25 @@ def create_organization(
     db: Session = Depends(get_db),
 ):
     current_user = require_user(request, db)
-    email_lower = (current_user.email or "").lower()
-    if email_lower not in ADMIN_EMAILS:
-        raise HTTPException(status_code=403, detail="Admin only")
+    require_platform_admin(current_user)
 
-    name = (payload or {}).get("name")
-    if not name:
-        raise HTTPException(status_code=400, detail="Organization name is required")
+    name = (payload or {}).get("name") or "New Organization"
 
-    invite_code = secrets.token_urlsafe(12)
+    # generate unique invite code
+    invite_code = None
+    attempts = 0
+    while not invite_code:
+        candidate = secrets.token_urlsafe(8)
+        exists = (
+            db.query(OrganizationORM)
+            .filter(OrganizationORM.invite_code == candidate)
+            .first()
+        )
+        if not exists:
+            invite_code = candidate
+        attempts += 1
+        if attempts > 5 and not invite_code:
+            raise HTTPException(status_code=500, detail="Could not generate unique invite code")
 
     org = OrganizationORM(
         id=str(uuid.uuid4()),
@@ -1336,9 +1451,379 @@ def create_organization(
     db.refresh(org)
 
     return {
-        "org_id": org.id,
+        "id": org.id,
         "name": org.name,
+        "owner_user_id": org.owner_user_id,
+        "owner_email": None,
         "invite_code": invite_code,
+        "created_at": org.created_at.isoformat() if org.created_at else None,
+    }
+
+# ============================================================
+# Integrations (Gmail / Calendar)
+# ============================================================
+
+def _ensure_admin_set():
+    return {e.strip().lower() for e in ADMIN_EMAILS}
+
+
+@api_router.get("/integrations/status")
+def integrations_status(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    accounts = (
+        db.query(ExternalAccountORM)
+        .filter(ExternalAccountORM.user_id == current_user.id)
+        .all()
+    )
+    status_map = {
+        "gmail": {"connected": False, "last_updated_at": None},
+        "calendar": {"connected": False, "last_updated_at": None},
+    }
+    provider_to_key = {
+        "google_gmail": "gmail",
+        "google_calendar": "calendar",
+    }
+    for acct in accounts:
+        key = provider_to_key.get(acct.provider)
+        if not key:
+            continue
+        status_map[key] = {
+            "connected": bool(acct.access_token),
+            "last_updated_at": acct.updated_at.isoformat() if acct.updated_at else None,
+        }
+    return status_map
+
+
+def _build_google_auth_url(redirect_uri: str, scope: str, state: str) -> str:
+    params = {
+        "client_id": os.getenv("GOOGLE_CLIENT_ID"),
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": scope,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+    }
+    return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
+
+
+def _exchange_google_code(code: str, redirect_uri: str) -> dict:
+    data = {
+        "code": code,
+        "client_id": os.getenv("GOOGLE_CLIENT_ID"),
+        "client_secret": os.getenv("GOOGLE_CLIENT_SECRET"),
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }
+    resp = httpx.post(GOOGLE_TOKEN_URL, data=data, timeout=10)
+    if resp.status_code != 200:
+        raise HTTPException(status_code=400, detail="Failed to exchange code with Google")
+    return resp.json()
+
+
+def _handle_google_callback(
+    request: Request,
+    db: Session,
+    current_user: UserORM,
+    provider: str,
+    scope: str,
+    state_key: str,
+) -> RedirectResponse:
+    state = request.query_params.get("state")
+    expected = request.session.get(state_key)
+    if not state or not expected or state != expected:
+        raise HTTPException(status_code=400, detail="Invalid state")
+
+    code = request.query_params.get("code")
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing code")
+
+    redirect_uri = str(request.url_for(f"{provider}_callback"))
+    token_data = _exchange_google_code(code, redirect_uri)
+
+    access_token = token_data.get("access_token")
+    refresh_token = token_data.get("refresh_token")
+    expires_in = token_data.get("expires_in") or 0
+    scopes_raw = token_data.get("scope") or ""
+    scopes = scopes_raw.split() if isinstance(scopes_raw, str) else scopes_raw
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+
+    upsert_external_account(
+        db=db,
+        user_id=current_user.id,
+        provider=provider,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=expires_at,
+        scopes=scopes or [],
+    )
+
+    frontend_url = os.getenv("FRONTEND_APP_URL", "/")
+    redirect_target = f"{frontend_url}/settings?connected={provider}"
+    return RedirectResponse(url=redirect_target)
+
+
+@api_router.get("/integrations/google/gmail/start")
+def start_google_gmail_oauth(request: Request, current_user: User = Depends(get_current_user)):
+    state = secrets.token_urlsafe(16)
+    request.session["oauth_state_google_gmail"] = state
+    redirect_uri = str(request.url_for("google_gmail_callback"))
+    url = _build_google_auth_url(redirect_uri, GOOGLE_GMAIL_SCOPE, state)
+    return RedirectResponse(url=url)
+
+
+@api_router.get("/integrations/google/calendar/start")
+def start_google_calendar_oauth(request: Request, current_user: User = Depends(get_current_user)):
+    state = secrets.token_urlsafe(16)
+    request.session["oauth_state_google_calendar"] = state
+    redirect_uri = str(request.url_for("google_calendar_callback"))
+    url = _build_google_auth_url(redirect_uri, GOOGLE_CALENDAR_SCOPE, state)
+    return RedirectResponse(url=url)
+
+
+@api_router.get("/integrations/google/gmail/callback", name="google_gmail_callback")
+def google_gmail_callback(request: Request, db: Session = Depends(get_db)):
+    current_user = require_user(request, db)
+    return _handle_google_callback(
+        request=request,
+        db=db,
+        current_user=current_user,
+        provider="google_gmail",
+        scope=GOOGLE_GMAIL_SCOPE,
+        state_key="oauth_state_google_gmail",
+    )
+
+
+@api_router.get("/integrations/google/calendar/callback", name="google_calendar_callback")
+def google_calendar_callback(request: Request, db: Session = Depends(get_db)):
+    current_user = require_user(request, db)
+    return _handle_google_callback(
+        request=request,
+        db=db,
+        current_user=current_user,
+        provider="google_calendar",
+        scope=GOOGLE_CALENDAR_SCOPE,
+        state_key="oauth_state_google_calendar",
+    )
+
+
+@api_router.delete("/integrations/{provider}")
+def disconnect_integration(
+    provider: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if provider not in ALLOWED_INTEGRATION_PROVIDERS:
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+
+    (
+        db.query(ExternalAccountORM)
+        .filter(
+            ExternalAccountORM.user_id == current_user.id,
+            ExternalAccountORM.provider == provider,
+        )
+        .delete()
+    )
+    db.commit()
+    return {"success": True}
+
+# ============================================================
+# Daily Brief
+# ============================================================
+
+def _fetch_recent_emails(token: str) -> List[dict]:
+    """
+    Minimal Gmail fetch: list messages newer than 1d and pull snippet.
+    """
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"q": "newer_than:1d", "maxResults": 20}
+    base = "https://www.googleapis.com/gmail/v1/users/me/messages"
+    resp = httpx.get(base, headers=headers, params=params, timeout=10)
+    if resp.status_code != 200:
+        return []
+    data = resp.json()
+    messages = data.get("messages", []) or []
+    results = []
+    for msg in messages[:20]:
+        mid = msg.get("id")
+        if not mid:
+            continue
+        detail = httpx.get(f"{base}/{mid}", headers=headers, timeout=10)
+        if detail.status_code != 200:
+            continue
+        body = detail.json()
+        snippet = body.get("snippet") or ""
+        payload = body.get("payload") or {}
+        headers_list = payload.get("headers") or []
+        header_map = {h.get("name"): h.get("value") for h in headers_list if h.get("name")}
+        results.append(
+            {
+                "id": mid,
+                "thread_id": body.get("threadId"),
+                "from": header_map.get("From"),
+                "subject": header_map.get("Subject"),
+                "snippet": snippet,
+                "received_at": body.get("internalDate"),
+            }
+        )
+    return results
+
+
+def _fetch_calendar_events(token: str) -> List[dict]:
+    headers = {"Authorization": f"Bearer {token}"}
+    now = datetime.now(timezone.utc)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=2)
+    params = {
+        "timeMin": start.isoformat(),
+        "timeMax": end.isoformat(),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": 20,
+    }
+    url = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+    resp = httpx.get(url, headers=headers, params=params, timeout=10)
+    if resp.status_code != 200:
+        return []
+    data = resp.json()
+    events = data.get("items", []) or []
+    normalized = []
+    for ev in events:
+        start_at = ev.get("start", {}).get("dateTime") or ev.get("start", {}).get("date")
+        end_at = ev.get("end", {}).get("dateTime") or ev.get("end", {}).get("date")
+        normalized.append(
+            {
+                "id": ev.get("id"),
+                "title": ev.get("summary"),
+                "start_time": start_at,
+                "end_time": end_at,
+                "location": ev.get("location"),
+                "is_all_day": bool(ev.get("start", {}).get("date")),
+            }
+        )
+    return normalized
+
+
+def _fetch_mentions(db: Session, user: UserORM) -> List[dict]:
+    if not getattr(user, "org_id", None):
+        return []
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    messages = (
+        db.query(MessageORM, RoomORM)
+        .join(RoomORM, RoomORM.id == MessageORM.room_id)
+        .filter(
+            RoomORM.org_id == user.org_id,
+            MessageORM.created_at >= since,
+            MessageORM.content.ilike("%@%"),
+        )
+        .all()
+    )
+    results = []
+    for msg, room in messages:
+        snippet = (msg.content or "")[:200]
+        results.append(
+            {
+                "room_id": room.id,
+                "room_name": room.name,
+                "sender_name": msg.sender_name,
+                "snippet": snippet,
+                "created_at": msg.created_at.isoformat() if msg.created_at else None,
+            }
+        )
+    return results
+
+
+def _summarize_brief(emails: List[dict], events: List[dict], mentions: List[dict]) -> dict:
+    system_prompt = "You are a daily brief assistant. Produce concise JSON summary."
+    user_prompt = json.dumps(
+        {
+            "instructions": "Summarize into urgent, follow_ups, fyi arrays.",
+            "emails": emails,
+            "events": events,
+            "mentions": mentions,
+        },
+        ensure_ascii=False,
+    )
+    completion = openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.2,
+    )
+    content = completion.choices[0].message.content
+    try:
+        parsed = json.loads(content)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to parse summary JSON")
+    for key in ["urgent", "follow_ups", "fyi"]:
+        if key not in parsed or not isinstance(parsed[key], list):
+            raise HTTPException(status_code=500, detail="Invalid summary structure")
+    return parsed
+
+
+@api_router.get("/brief/today")
+def daily_brief(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+
+    today = datetime.now(timezone.utc).date()
+    brief = (
+        db.query(DailyBriefORM)
+        .filter(DailyBriefORM.user_id == current_user.id, DailyBriefORM.date == today)
+        .first()
+    )
+    if brief and brief.generated_at and brief.generated_at > datetime.now(timezone.utc) - timedelta(hours=1):
+        return {
+            "date": today.isoformat(),
+            "generated_at": brief.generated_at.isoformat(),
+            "summary": brief.summary_json,
+        }
+
+    missing = []
+    gmail_token = get_valid_access_token(db, current_user.id, "google_gmail")
+    calendar_token = get_valid_access_token(db, current_user.id, "google_calendar")
+    if not gmail_token:
+        missing.append("gmail")
+    if not calendar_token:
+        missing.append("calendar")
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "missing_integrations", "missing": missing},
+        )
+
+    emails = _fetch_recent_emails(gmail_token)
+    events = _fetch_calendar_events(calendar_token)
+    mentions = _fetch_mentions(db, current_user)
+
+    summary = _summarize_brief(emails, events, mentions)
+
+    if brief:
+        brief.summary_json = summary
+        brief.generated_at = datetime.now(timezone.utc)
+    else:
+        brief = DailyBriefORM(
+            id=str(uuid.uuid4()),
+            user_id=current_user.id,
+            org_id=getattr(current_user, "org_id", None),
+            date=today,
+            summary_json=summary,
+            generated_at=datetime.now(timezone.utc),
+        )
+        db.add(brief)
+    db.commit()
+
+    return {
+        "date": today.isoformat(),
+        "generated_at": brief.generated_at.isoformat() if brief.generated_at else None,
+        "summary": summary,
     }
 
 @api_router.get("/tasks", response_model=List[TaskOut])

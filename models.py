@@ -6,7 +6,7 @@ from sqlalchemy import UniqueConstraint
 
 from sqlalchemy import (
     Column, DateTime, Float, ForeignKey, String, Text, JSON,
-    Integer, Boolean
+    Integer, Boolean, UniqueConstraint, Date
 )
 from sqlalchemy.orm import relationship
 
@@ -30,6 +30,7 @@ class User(Base):
     credentials = relationship("UserCredential", back_populates="user", uselist=False)
     sentiments = relationship("UserSentiment", back_populates="user")
     room_memberships = relationship("RoomMember", back_populates="user")
+    external_accounts = relationship("ExternalAccount", back_populates="user", cascade="all, delete-orphan")
 
 # ---------------------------
 # USER CREDENTIALS
@@ -122,6 +123,37 @@ class Room(Base):
     messages = relationship("Message", back_populates="room")
     memories = relationship("MemoryRecord", back_populates="room")
     members = relationship("RoomMember", back_populates="room", cascade="all, delete-orphan")
+
+
+class ExternalAccount(Base):
+    __tablename__ = "external_accounts"
+
+    id = Column(String, primary_key=True, index=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    provider = Column(String, nullable=False, index=True)  # e.g., google_gmail, google_calendar
+    access_token = Column(Text, nullable=True)
+    refresh_token = Column(Text, nullable=True)
+    scopes = Column(JSON, default=list)
+    expires_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=datetime.now(timezone.utc), onupdate=datetime.now(timezone.utc))
+
+    user = relationship("User", back_populates="external_accounts")
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "provider", name="uq_external_account_user_provider"),
+    )
+
+
+class DailyBrief(Base):
+    __tablename__ = "daily_briefs"
+
+    id = Column(String, primary_key=True, index=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    org_id = Column(String, ForeignKey("organizations.id"), nullable=True, index=True)
+    date = Column(Date, nullable=False, index=True)
+    summary_json = Column(JSON, nullable=False)
+    generated_at = Column(DateTime, default=datetime.now(timezone.utc), index=True)
 
 class RoomOut(BaseModel):
     id: str
