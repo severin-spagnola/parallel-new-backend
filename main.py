@@ -485,6 +485,12 @@ def login(payload: AuthLoginRequest, db: Session = Depends(get_db)):
     if not cred or not verify_password(payload.password, cred.password_hash):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
+    # Auto-provision org for platform admins on login
+    try:
+        ensure_admin_org(db, user)
+    except Exception:
+        logger.exception("Failed to ensure admin org on login")
+
     token = create_access_token({"sub": user.id})
     resp = JSONResponse({"ok": True})
     set_auth_cookie(resp, token)
@@ -534,6 +540,11 @@ async def google_callback(
         db.add(cred)
         db.commit()
         db.refresh(user)
+
+    try:
+        ensure_admin_org(db, user)
+    except Exception:
+        logger.exception("Failed to ensure admin org on Google callback")
 
     token_str = create_access_token({"sub": user.id})
     frontend_app_url = os.getenv("FRONTEND_APP_URL")
