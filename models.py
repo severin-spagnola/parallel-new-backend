@@ -341,6 +341,8 @@ class UserOut(BaseModel):
     role: Optional[str] = None  
 
     permissions: Optional[Permissions] = None
+    org_id: Optional[str] = None
+    is_platform_admin: bool = False
 
     class Config:
         from_attributes = True

@@ -822,7 +822,8 @@ def ensure_admin_org(db: Session, user: UserORM) -> None:
 def read_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     role = getattr(current_user, "role", None)
     email_lower = (current_user.email or "").lower()
-    is_admin = email_lower in ADMIN_EMAILS
+    admin_emails = {e.strip().lower() for e in ADMIN_EMAILS}
+    is_admin = email_lower in admin_emails
     
     # Auto-provision org for platform admins
     ensure_admin_org(db, current_user)
@@ -841,6 +842,7 @@ def read_me(current_user: User = Depends(get_current_user), db: Session = Depend
         "org_id": org_id,  # ← ADD THIS
         "permissions": getattr(current_user, "permissions", {}),  # ← ADD THIS TOO
         "is_admin": is_admin,
+        "is_platform_admin": is_admin,
         "needs_invite": needs_invite,
     }
 
