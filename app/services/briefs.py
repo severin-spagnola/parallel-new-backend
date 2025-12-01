@@ -1,88 +1,104 @@
-import uuid
+"""
+Daily Brief API endpoints
+"""
 from datetime import datetime, timezone
-from typing import List, Dict
+import uuid
+from typing import Optional
 
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from models import (
-    ExternalAccount as ExternalAccountORM,
-    DailyBrief as DailyBriefORM,
-    User as UserORM,
-)
+from database import SessionLocal
+from models import DailyBrief as DailyBriefORM, User as UserORM
+from app.services.briefs import generate_daily_brief, MissingIntegrationsError
+
+router = APIRouter(prefix="/brief", tags=["briefs"])
 
 
-class MissingIntegrationsError(Exception):
-    def __init__(self, missing: List[str]):
-        super().__init__("missing_integrations")
-        self.missing = missing
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
-def _check_integrations(db: Session, user_id: str) -> None:
-    missing = []
-    gmail = (
-        db.query(ExternalAccountORM)
+def require_user(request: Request, db: Session) -> UserORM:
+    """Lazy import to avoid circular imports"""
+    from main import require_user as main_require_user
+    return main_require_user(request, db)
+
+
+@router.get("/today")
+def get_daily_brief(
+    request: Request,
+    force: bool = False,
+    db: Session = Depends(get_db),
+):
+    """
+    Get daily brief for the current user
+    
+    - Cached per user per day
+    - Use ?force=true to regenerate
+    - Returns structured personal/org/outbound data
+    - Returns error if integrations missing
+    """
+    current_user = require_user(request, db)
+    today = datetime.now(timezone.utc).date()
+
+    # Check cache
+    brief = (
+        db.query(DailyBriefORM)
         .filter(
-            ExternalAccountORM.user_id == user_id,
-            ExternalAccountORM.provider == "google_gmail",
-            ExternalAccountORM.access_token.isnot(None),
+            DailyBriefORM.user_id == current_user.id,
+            DailyBriefORM.date == today
         )
         .first()
     )
-    cal = (
-        db.query(ExternalAccountORM)
-        .filter(
-            ExternalAccountORM.user_id == user_id,
-            ExternalAccountORM.provider == "google_calendar",
-            ExternalAccountORM.access_token.isnot(None),
+
+    # Return cached if exists and not forcing refresh
+    if brief and not force:
+        return {
+            "date": brief.date.isoformat(),
+            "generated_at": brief.generated_at.isoformat() if brief.generated_at else None,
+            **brief.summary_json,
+        }
+
+    # Generate new brief
+    try:
+        summary = generate_daily_brief(current_user, db)
+    except MissingIntegrationsError as mie:
+        return {
+            "error": "missing_integrations",
+            "missing": mie.missing
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    # Save to database
+    if brief:
+        brief.summary_json = summary
+        brief.generated_at = datetime.now(timezone.utc)
+    else:
+        brief = DailyBriefORM(
+            id=str(uuid.uuid4()),
+            user_id=current_user.id,
+            org_id=getattr(current_user, "org_id", None),
+            date=today,
+            summary_json=summary,
+            generated_at=datetime.now(timezone.utc),
         )
-        .first()
-    )
-    if not gmail:
-        missing.append("gmail")
-    if not cal:
-        missing.append("calendar")
-    if missing:
-        raise MissingIntegrationsError(missing)
+        db.add(brief)
+    
+    db.commit()
 
-
-def _stub_section(title: str) -> List[Dict]:
-    return [{"title": title, "summary": "Coming soon"}]
-
-
-def generate_daily_brief(user: UserORM, db: Session) -> dict:
-    """
-    Stubbed daily brief generation. Checks integrations, then returns structured JSON.
-    """
-    _check_integrations(db, user.id)
-
-    now = datetime.now(timezone.utc)
-    today = now.date().isoformat()
-
-    # Placeholder summaries; replace with real Gmail/Calendar/mentions/org data later.
-    personal = {
-        "top_priority_items": _stub_section("Top priority"),
-        "unread_email_summary": _stub_section("Unread email summary"),
-        "calendar_summary": _stub_section("Calendar summary"),
-        "mentions_summary": _stub_section("Mentions"),
-        "suggested_actions": _stub_section("Suggested actions"),
-    }
-    org = {
-        "top_org_risks": _stub_section("Org risks"),
-        "department_statuses": _stub_section("Department status"),
-        "bottlenecks": _stub_section("Bottlenecks"),
-        "org_activity_summary": _stub_section("Org activity"),
-    }
-    outbound = {
-        "at_risk_clients": _stub_section("At-risk clients"),
-        "client_opportunities": _stub_section("Client opportunities"),
-        "external_triggers": _stub_section("External triggers"),
-        "outbound_recommendations": _stub_section("Recommendations"),
-    }
-
+    # Return structured response
     return {
-        "date": today,
-        "generated_at": now.isoformat(),
-        "personal": personal,
-        "org": org,
-        "outbound": outbound,
+        "date": summary.get("date"),
+        "generated_at": summary.get("generated_at"),
+        "personal": summary.get("personal", {}),
+        "org": summary.get("org", {}),
+        "outbound": summary.get("outbound", {}),
     }
