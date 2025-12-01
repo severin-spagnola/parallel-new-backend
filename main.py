@@ -1531,7 +1531,6 @@ def _exchange_google_code(code: str, redirect_uri: str) -> dict:
         raise HTTPException(status_code=400, detail="Failed to exchange code with Google")
     return resp.json() # aa
 
-
 def _handle_google_callback(
     request: Request,
     db: Session,
@@ -1540,18 +1539,48 @@ def _handle_google_callback(
     scope: str,
     state_key: str,
 ) -> RedirectResponse:
+    # Get callback parameters
     state = request.query_params.get("state")
+    code = request.query_params.get("code")
     expected = request.session.get(state_key)
+    
+    # ✅ DEBUG LOGGING
+    print(f"🔍 OAuth callback debug for {provider}:")
+    print(f"   State from Google: {state}")
+    print(f"   Expected state (session): {expected}")
+    print(f"   State key: {state_key}")
+    print(f"   Code: {code[:20]}..." if code else "   Code: None")
+    
+    # Validate state
     if not state or not expected or state != expected:
+        print(f"❌ STATE MISMATCH!")
+        print(f"   Received: {state}")
+        print(f"   Expected: {expected}")
         raise HTTPException(status_code=400, detail="Invalid state")
 
-    code = request.query_params.get("code")
     if not code:
+        print(f"❌ MISSING CODE")
         raise HTTPException(status_code=400, detail="Missing code")
 
-    redirect_uri = str(request.url_for(f"{provider}_callback"))
-    token_data = _exchange_google_code(code, redirect_uri)
+    # ✅ FIX: Build redirect_uri manually to ensure it matches /start
+    # Use BACKEND_URL instead of request.url_for to avoid issues
+    provider_path = provider.replace("google_", "")  # "google_gmail" -> "gmail"
+    redirect_uri = f"{BACKEND_URL}/api/integrations/google/{provider_path}/callback"
+    
+    print(f"   Redirect URI for token exchange: {redirect_uri}")
+    
+    # Exchange code for tokens
+    try:
+        token_data = _exchange_google_code(code, redirect_uri)
+        print(f"✅ Token exchange successful")
+    except Exception as e:
+        print(f"❌ Token exchange failed: {str(e)}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to exchange code with Google: {str(e)}"
+        )
 
+    # Extract token data
     access_token = token_data.get("access_token")
     refresh_token = token_data.get("refresh_token")
     expires_in = token_data.get("expires_in") or 0
@@ -1559,18 +1588,35 @@ def _handle_google_callback(
     scopes = scopes_raw.split() if isinstance(scopes_raw, str) else scopes_raw
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
-    upsert_external_account(
-        db=db,
-        user_id=current_user.id,
-        provider=provider,
-        access_token=access_token,
-        refresh_token=refresh_token,
-        expires_at=expires_at,
-        scopes=scopes or [],
-    )
+    print(f"   Access token: {access_token[:20]}..." if access_token else "   No access token")
+    print(f"   Refresh token: {'Present' if refresh_token else 'None'}")
+    print(f"   Expires at: {expires_at}")
 
-    frontend_url = os.getenv("FRONTEND_APP_URL", "/")
-    redirect_target = f"{frontend_url}/settings?connected={provider}"
+    # Save to database
+    try:
+        upsert_external_account(
+            db=db,
+            user_id=current_user.id,
+            provider=provider,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_at=expires_at,
+            scopes=scopes or [],
+        )
+        print(f"✅ Saved external account for user {current_user.id}")
+    except Exception as e:
+        print(f"❌ Failed to save external account: {str(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to save tokens: {str(e)}"
+        )
+
+    # ✅ FIX: Redirect to frontend (not FRONTEND_APP_URL which has /app)
+    # Use the simple provider name for the query param
+    simple_provider = provider.replace("google_", "")  # "google_gmail" -> "gmail"
+    redirect_target = f"https://parallelos.ai/settings?connected={simple_provider}"
+    
+    print(f"✅ Redirecting to: {redirect_target}")
     return RedirectResponse(url=redirect_target)
 
 @api_router.get("/integrations/google/gmail/start")
