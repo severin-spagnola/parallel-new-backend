@@ -343,6 +343,7 @@ class UserOut(BaseModel):
     permissions: Optional[Permissions] = None
     org_id: Optional[str] = None
     is_platform_admin: bool = False
+    needs_invite: bool = False
 
     class Config:
         from_attributes = True

@@ -772,17 +772,25 @@ def get_or_create_org_for_user(db: Session, user: UserORM) -> OrganizationORM:
 RAW_ADMIN_EMAILS = os.getenv("ADMIN_EMAILS") or ""
 ADMIN_EMAILS = {e.strip().lower() for e in RAW_ADMIN_EMAILS.split(",") if e.strip()}
 
-def ensure_admin_org(db: Session, user: UserORM) -> None:
-    email_lower = (user.email or "").lower()
-    if email_lower not in ADMIN_EMAILS:
-        return
+def is_platform_admin_email(email: str | None) -> bool:
+    if not email:
+        return False
+    return email.lower() in ADMIN_EMAILS
+
+def generate_invite_code() -> str:
+    return secrets.token_urlsafe(8)
+
+def ensure_admin_org(db: Session, user: UserORM) -> OrganizationORM | None:
+    if not is_platform_admin_email(getattr(user, "email", None)):
+        return None
+    # If already has an org, just return it
     if getattr(user, "org_id", None):
-        return
+        return db.query(OrganizationORM).filter(OrganizationORM.id == user.org_id).first()
 
     org = OrganizationORM(
         id=str(uuid.uuid4()),
         name=f"{user.name or user.email}'s Organization",
-        invite_code=secrets.token_urlsafe(12),
+        invite_code=generate_invite_code(),
         owner_user_id=user.id,
         created_at=datetime.now(timezone.utc),
     )
@@ -816,17 +824,18 @@ def ensure_admin_org(db: Session, user: UserORM) -> None:
     db.add(membership)
 
     db.commit()
-    db.refresh(user) #FIN
+    db.refresh(user)
+    db.refresh(org)
+    return org
 
 @api_router.get("/me")
 def read_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     role = getattr(current_user, "role", None)
-    email_lower = (current_user.email or "").lower()
-    admin_emails = {e.strip().lower() for e in ADMIN_EMAILS}
-    is_admin = email_lower in admin_emails
+    is_admin = is_platform_admin_email(getattr(current_user, "email", None))
     
     # Auto-provision org for platform admins
-    ensure_admin_org(db, current_user)
+    if is_admin and not getattr(current_user, "org_id", None):
+        ensure_admin_org(db, current_user)
     
     # Refresh user from DB after potential org creation
     db.refresh(current_user)
