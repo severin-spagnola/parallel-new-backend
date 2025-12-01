@@ -2622,9 +2622,9 @@ def on_startup():
     Base.metadata.create_all(bind=engine)
 
 
-api_router.include_router(briefs.router, prefix="/api")
-api_router.include_router(org_graph.router, prefix="/api")
-api_router.include_router(org_stats.router, prefix="/api")
-api_router.include_router(outbound.router, prefix="/api")
-api_router.include_router(admin.router, prefix="/api")
+api_router.include_router(briefs.router)
+api_router.include_router(org_graph.router)
+api_router.include_router(org_stats.router)
+api_router.include_router(outbound.router)
+api_router.include_router(admin.router)
 app.include_router(api_router)

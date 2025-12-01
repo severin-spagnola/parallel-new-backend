@@ -10,7 +10,6 @@ from models import Room as RoomORM, Message as MessageORM, RoomMember as RoomMem
 
 router = APIRouter(prefix="/org", tags=["org-graph"])
 
-
 def get_db():
     db = SessionLocal()
     try:
