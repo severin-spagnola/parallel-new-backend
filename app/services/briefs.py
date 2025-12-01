@@ -12,16 +12,12 @@ from database import SessionLocal
 from models import DailyBrief as DailyBriefORM, User as UserORM
 from ..api.briefs import generate_daily_brief, MissingIntegrationsError
 
-router = APIRouter(prefix="/brief", tags=["briefs"])
-
-
 def get_db():
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
-
 
 def require_user(request: Request, db: Session) -> UserORM:
     """Lazy import to avoid circular imports"""

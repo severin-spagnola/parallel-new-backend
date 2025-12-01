@@ -6,8 +6,11 @@ from datetime import datetime, timezone
 from typing import List
 
 from sqlalchemy.orm import Session
+from fastapi import APIRouter
 
 from models import ExternalAccount, User as UserORM
+
+router = APIRouter(prefix="/brief", tags=["briefs"])
 
 class MissingIntegrationsError(Exception):
     """Raised when required integrations are not connected"""
