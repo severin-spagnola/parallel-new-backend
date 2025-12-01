@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from models import ExternalAccount, User as UserORM
 
-
 class MissingIntegrationsError(Exception):
     """Raised when required integrations are not connected"""
     def __init__(self, missing: List[str]):
