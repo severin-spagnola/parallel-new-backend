@@ -59,6 +59,7 @@ from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
 from dotenv import load_dotenv
 from urllib.parse import urlencode
 from app.api import briefs
+from app.services.briefs import generate_daily_brief, MissingIntegrationsError
 
 load_dotenv()
 
