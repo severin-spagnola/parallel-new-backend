@@ -1523,7 +1523,7 @@ def _exchange_google_code(code: str, redirect_uri: str) -> dict:
     resp = httpx.post(GOOGLE_TOKEN_URL, data=data, timeout=10)
     if resp.status_code != 200:
         raise HTTPException(status_code=400, detail="Failed to exchange code with Google")
-    return resp.json()
+    return resp.json() # aa
 
 
 def _handle_google_callback(
