@@ -81,7 +81,7 @@ app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
 api_router = APIRouter(prefix="/api")
 
-api_router.include_router(briefs.router, prefix="/api")
+api_router.include_router(briefs.router)
 app.include_router(api_router)
 
 origins = [
