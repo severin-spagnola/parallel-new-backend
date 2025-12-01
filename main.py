@@ -2305,55 +2305,89 @@ Memory Context:
 from textwrap import dedent
 
 @api_router.get("/daily-brief")
-def daily_brief(request: Request, db: Session = Depends(get_db)):
+def daily_brief(request: Request, force: bool = False, db: Session = Depends(get_db)):
+    """
+    Get daily brief with real Gmail/Calendar data
+    
+    - Cached per user per day
+    - Use ?force=true to regenerate
+    """
     user = require_user(request, db)
+    today = datetime.now(timezone.utc).date()
 
-    # Grab the last N messages for this user across rooms (very simple)
-    recent_messages = (
-        db.query(MessageORM)
-        .filter(MessageORM.sender_id == user.id)
-        .order_by(MessageORM.created_at.desc())
-        .limit(30)
-        .all()
-    )
+    # Check cache (if you have DailyBrief model)
+    # If not, skip caching for now
+    try:
+        brief = (
+            db.query(DailyBriefORM)
+            .filter(
+                DailyBriefORM.user_id == user.id,
+                DailyBriefORM.date == today
+            )
+            .first()
+        )
 
-    # Build a tiny text context
-    lines = []
-    for m in reversed(recent_messages):
-        ts = m.created_at.isoformat() if m.created_at else ""
-        lines.append(f"[{ts}] ({m.room_id}) {m.content}")
-    context_blob = "\n".join(lines) or "No recent activity."
+        # Return cached if exists and not forcing refresh
+        if brief and not force:
+            return {
+                "date": brief.date.isoformat(),
+                "generated_at": brief.generated_at.isoformat() if brief.generated_at else None,
+                **brief.summary_json,
+            }
+    except:
+        # If DailyBrief table doesn't exist yet, skip caching
+        brief = None
 
-    prompt = dedent(
-        f"""
-        You are an assistant summarizing this user's recent Parallel activity.
+    # Generate new brief with real data
+    try:
+        from app.services.briefs import generate_daily_brief, MissingIntegrationsError
+        
+        try:
+            summary = generate_daily_brief(user, db)
+        except MissingIntegrationsError as mie:
+            return {
+                "error": "missing_integrations",
+                "missing": mie.missing
+            }
+        
+    except ImportError:
+        # Fallback if services aren't available
+        return {
+            "error": "service_unavailable",
+            "message": "Daily brief service not configured"
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
-        Recent messages (newest last):
-        {context_blob}
+    # Save to database (if table exists)
+    if brief:
+        brief.summary_json = summary
+        brief.generated_at = datetime.now(timezone.utc)
+        db.commit()
+    else:
+        try:
+            brief = DailyBriefORM(
+                id=str(uuid.uuid4()),
+                user_id=user.id,
+                org_id=getattr(user, "org_id", None),
+                date=today,
+                summary_json=summary,
+                generated_at=datetime.now(timezone.utc),
+            )
+            db.add(brief)
+            db.commit()
+        except:
+            # If table doesn't exist, skip saving
+            pass
 
-        Write a concise daily brief with:
-        - 3–5 bullet points about what they worked on
-        - 1–3 suggested follow-ups or next steps
-        """
-    ).strip()
-
-    # Use your configured OpenAI client/model
-    completion = openai_client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[
-            {"role": "system", "content": "You summarize daily work activity."},
-            {"role": "user", "content": prompt},
-        ],
-    )
-
-    summary = completion.choices[0].message.content.strip()
-    return {"summary": summary}
-
-
-
-
-
-
+    # Return structured response
+    return {
+        "date": summary.get("date"),
+        "generated_at": summary.get("generated_at"),
+        "personal": summary.get("personal", {}),
+        "org": summary.get("org", {}),
+        "outbound": summary.get("outbound", {}),
+    }
 
 @api_router.get("/rooms", response_model=List[RoomOut])
 async def list_rooms(
@@ -2623,7 +2657,6 @@ def on_startup():
     Base.metadata.create_all(bind=engine)
 
 
-api_router.include_router(briefs.router)
 api_router.include_router(org_graph.router)
 api_router.include_router(org_stats.router)
 api_router.include_router(outbound.router)
