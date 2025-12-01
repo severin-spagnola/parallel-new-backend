@@ -837,9 +837,15 @@ def read_me(current_user: User = Depends(get_current_user), db: Session = Depend
 
     needs_invite = user.org_id is None
     
-    # ✅ ADD THIS: Calculate is_platform_admin
+    # ✅ FIX: Handle both set and string
     email_lower = (user.email or "").lower()
-    admin_emails = [e.strip().lower() for e in ADMIN_EMAILS.split(",")]
+    if isinstance(ADMIN_EMAILS, set):
+        # Already a set from config.py
+        admin_emails = {e.strip().lower() for e in ADMIN_EMAILS}
+    else:
+        # It's a string, split it
+        admin_emails = {e.strip().lower() for e in ADMIN_EMAILS.split(",")}
+    
     is_platform_admin = email_lower in admin_emails
 
     return {
@@ -849,7 +855,7 @@ def read_me(current_user: User = Depends(get_current_user), db: Session = Depend
         "org_id": user.org_id,
         "permissions": user.permissions,
         "needs_invite": needs_invite,
-        "is_platform_admin": is_platform_admin  # ✅ ADD THIS LINE
+        "is_platform_admin": is_platform_admin
     }
 
 @api_router.post("/org/join")
