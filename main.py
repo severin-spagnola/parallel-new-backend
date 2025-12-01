@@ -58,7 +58,7 @@ from openai import OpenAI
 from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
 from dotenv import load_dotenv
 from urllib.parse import urlencode
-from app.api import briefs, org_graph, org_stats, outbound, integrations, admin
+from app.api import briefs, org_graph, org_stats, outbound, admin
 from app.services.briefs import generate_daily_brief, MissingIntegrationsError
 
 load_dotenv()
@@ -2626,6 +2626,5 @@ api_router.include_router(briefs.router, prefix="/api")
 api_router.include_router(org_graph.router, prefix="/api")
 api_router.include_router(org_stats.router, prefix="/api")
 api_router.include_router(outbound.router, prefix="/api")
-api_router.include_router(integrations.router, prefix="/api")
 api_router.include_router(admin.router, prefix="/api")
 app.include_router(api_router)
