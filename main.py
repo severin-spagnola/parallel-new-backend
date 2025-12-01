@@ -81,9 +81,6 @@ app = FastAPI(title="Parallel Workspace — Clean Rebuild")
 
 api_router = APIRouter(prefix="/api")
 
-api_router.include_router(briefs.router)
-app.include_router(api_router)
-
 origins = [
     "http://localhost:5173",
     "https://parallelos.ai",
@@ -2625,3 +2622,5 @@ def on_startup():
     Base.metadata.create_all(bind=engine)
 
 
+api_router.include_router(briefs.router)
+app.include_router(api_router)
