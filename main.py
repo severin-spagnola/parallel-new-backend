@@ -58,6 +58,7 @@ from openai import OpenAI
 from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
 from dotenv import load_dotenv
 from urllib.parse import urlencode
+from app.api import briefs
 
 load_dotenv()
 
@@ -1756,141 +1757,6 @@ def _fetch_calendar_events(token: str) -> List[dict]:
     return normalized
 
 
-def _fetch_mentions(db: Session, user: UserORM) -> List[dict]:
-    if not getattr(user, "org_id", None):
-        return []
-    since = datetime.now(timezone.utc) - timedelta(hours=24)
-    messages = (
-        db.query(MessageORM, RoomORM)
-        .join(RoomORM, RoomORM.id == MessageORM.room_id)
-        .filter(
-            RoomORM.org_id == user.org_id,
-            MessageORM.created_at >= since,
-            MessageORM.content.ilike("%@%"),
-        )
-        .all()
-    )
-    results = []
-    for msg, room in messages:
-        snippet = (msg.content or "")[:200]
-        results.append(
-            {
-                "room_id": room.id,
-                "room_name": room.name,
-                "sender_name": msg.sender_name,
-                "snippet": snippet,
-                "created_at": msg.created_at.isoformat() if msg.created_at else None,
-            }
-        )
-    return results
-
-
-def _summarize_brief(emails: List[dict], events: List[dict], mentions: List[dict]) -> dict:
-    system_prompt = "You are a daily brief assistant. Produce concise JSON summary."
-    user_prompt = json.dumps(
-        {
-            "instructions": "Summarize into urgent, follow_ups, fyi arrays.",
-            "emails": emails,
-            "events": events,
-            "mentions": mentions,
-        },
-        ensure_ascii=False,
-    )
-    completion = openai_client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.2,
-    )
-    content = completion.choices[0].message.content
-    try:
-        parsed = json.loads(content)
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to parse summary JSON")
-    for key in ["urgent", "follow_ups", "fyi"]:
-        if key not in parsed or not isinstance(parsed[key], list):
-            raise HTTPException(status_code=500, detail="Invalid summary structure")
-    return parsed
-
-@api_router.get("/brief/today")
-def get_daily_brief(
-    request: Request,
-    force: bool = False,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
-    print(f"🔍 Daily brief requested by user {current_user.id}")
-    
-    # Check if user has connected Gmail/Calendar
-    gmail_account = db.query(ExternalAccountORM).filter(
-        ExternalAccountORM.user_id == current_user.id,
-        ExternalAccountORM.provider == "google_gmail"
-    ).first()
-    
-    calendar_account = db.query(ExternalAccountORM).filter(
-        ExternalAccountORM.user_id == current_user.id,
-        ExternalAccountORM.provider == "google_calendar"
-    ).first()
-    
-    print(f"   Gmail connected: {gmail_account is not None}")
-    print(f"   Calendar connected: {calendar_account is not None}")
-    
-    # ✅ If no integrations, return helpful error
-    if not gmail_account and not calendar_account:
-        return {
-            "error": "no_integrations",
-            "message": "Please connect Gmail and Calendar in Settings first.",
-            "connected": {
-                "gmail": False,
-                "calendar": False
-            }
-        }
-    
-    # ✅ If only partial integrations, warn user
-    if not gmail_account or not calendar_account:
-        return {
-            "error": "partial_integrations",
-            "message": f"Please connect {'Calendar' if gmail_account else 'Gmail'} in Settings for full brief.",
-            "connected": {
-                "gmail": gmail_account is not None,
-                "calendar": calendar_account is not None
-            }
-        }
-    
-    # ✅ Try to generate brief, catch errors
-    try:
-        # Your existing brief generation logic here
-        # (fetch emails, fetch calendar, summarize with AI)
-        
-        # For now, return mock data so we can test the UI
-        from datetime import date
-        return {
-            "date": str(date.today()),
-            "summary": {
-                "urgent": [
-                    {"subject": "Test email", "from": "test@example.com", "summary": "This is a test"}
-                ],
-                "follow_ups": [],
-                "fyi": []
-            },
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "connected": {
-                "gmail": True,
-                "calendar": True
-            }
-        }
-        
-    except Exception as e:
-        print(f"❌ Brief generation failed: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to generate brief: {str(e)}"
-        )
 
 @api_router.get("/tasks", response_model=List[TaskOut])
 def list_tasks(request: Request, db: Session = Depends(get_db)):
@@ -2754,4 +2620,5 @@ def update_user_permissions(
 def on_startup():
     Base.metadata.create_all(bind=engine)
 
+api_router.include_router(briefs.router, prefix="/api")
 app.include_router(api_router)
