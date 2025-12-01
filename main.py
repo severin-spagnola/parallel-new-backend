@@ -831,36 +831,26 @@ def ensure_admin_org(db: Session, user: UserORM) -> OrganizationORM | None:
 
 @api_router.get("/me")
 def read_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    role = getattr(current_user, "role", None)
-    is_admin = is_platform_admin_email(getattr(current_user, "email", None))
-    
-    # Auto-provision org for platform admins
-    if is_admin and not getattr(current_user, "org_id", None):
-        ensure_admin_org(db, current_user)
-    
-    # Refresh user from DB after potential org creation
-    db.refresh(current_user)
-    
-    org_id = getattr(current_user, "org_id", None)
-    needs_invite = org_id is None
+    user = db.query(UserORM).filter(UserORM.id == current_user.id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
 
-    response = {
-        "id": current_user.id,
-        "email": current_user.email,
-        "name": current_user.name,
-        "role": role,
-        "org_id": org_id,  # ← ADD THIS
-        "permissions": getattr(current_user, "permissions", {}),  # ← ADD THIS TOO
-        "is_admin": is_admin,
-        "is_platform_admin": is_admin,
+    needs_invite = user.org_id is None
+    
+    # ✅ ADD THIS: Calculate is_platform_admin
+    email_lower = (user.email or "").lower()
+    admin_emails = [e.strip().lower() for e in ADMIN_EMAILS.split(",")]
+    is_platform_admin = email_lower in admin_emails
+
+    return {
+        "id": user.id,
+        "email": user.email,
+        "name": user.name,
+        "org_id": user.org_id,
+        "permissions": user.permissions,
         "needs_invite": needs_invite,
+        "is_platform_admin": is_platform_admin  # ✅ ADD THIS LINE
     }
-
-    print("🔍 /api/me called for:", current_user.email)
-    print("   Org ID in DB:", org_id)
-    print("   Org ID in response:", response.get("org_id"))
-
-    return response
 
 @api_router.post("/org/join")
 def join_organization(
@@ -1577,7 +1567,6 @@ def _handle_google_callback(
     redirect_target = f"{frontend_url}/settings?connected={provider}"
     return RedirectResponse(url=redirect_target)
 
-
 @api_router.get("/integrations/google/gmail/start")
 def start_google_gmail_oauth(request: Request, current_user: User = Depends(get_current_user)):
     state = secrets.token_urlsafe(16)
@@ -1586,7 +1575,6 @@ def start_google_gmail_oauth(request: Request, current_user: User = Depends(get_
     url = _build_google_auth_url(redirect_uri, GOOGLE_GMAIL_SCOPE, state)
     return RedirectResponse(url=url)
 
-
 @api_router.get("/integrations/google/calendar/start")
 def start_google_calendar_oauth(request: Request, current_user: User = Depends(get_current_user)):
     state = secrets.token_urlsafe(16)
@@ -1594,7 +1582,6 @@ def start_google_calendar_oauth(request: Request, current_user: User = Depends(g
     redirect_uri = f"{BACKEND_URL}/api/integrations/google/calendar/callback"
     url = _build_google_auth_url(redirect_uri, GOOGLE_CALENDAR_SCOPE, state)
     return RedirectResponse(url=url)
-
 
 @api_router.get("/integrations/google/gmail/callback", name="google_gmail_callback")
 def google_gmail_callback(request: Request, db: Session = Depends(get_db)):
@@ -1608,7 +1595,6 @@ def google_gmail_callback(request: Request, db: Session = Depends(get_db)):
         state_key="oauth_state_google_gmail",
     )
 
-
 @api_router.get("/integrations/google/calendar/callback", name="google_calendar_callback")
 def google_calendar_callback(request: Request, db: Session = Depends(get_db)):
     current_user = require_user(request, db)
@@ -1620,7 +1606,6 @@ def google_calendar_callback(request: Request, db: Session = Depends(get_db)):
         scope=GOOGLE_CALENDAR_SCOPE,
         state_key="oauth_state_google_calendar",
     )
-
 
 @api_router.delete("/integrations/{provider}")
 def disconnect_integration(
