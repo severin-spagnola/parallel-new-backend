@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from database import SessionLocal
 from models import DailyBrief as DailyBriefORM, User as UserORM
-from services.briefs import generate_daily_brief, MissingIntegrationsError
+from app.services.briefs import generate_daily_brief, MissingIntegrationsError
 
 router = APIRouter(prefix="/brief", tags=["briefs"])
 
