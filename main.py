@@ -202,6 +202,7 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 ALLOWED_INTEGRATION_PROVIDERS = {"google_gmail", "google_calendar"}
 
 def build_system_context(db: Session, room: RoomORM) -> str:
@@ -1581,7 +1582,7 @@ def _handle_google_callback(
 def start_google_gmail_oauth(request: Request, current_user: User = Depends(get_current_user)):
     state = secrets.token_urlsafe(16)
     request.session["oauth_state_google_gmail"] = state
-    redirect_uri = str(request.url_for("google_gmail_callback"))
+    redirect_uri = f"{BACKEND_URL}/api/integrations/google/gmail/callback"
     url = _build_google_auth_url(redirect_uri, GOOGLE_GMAIL_SCOPE, state)
     return RedirectResponse(url=url)
 
@@ -1590,7 +1591,7 @@ def start_google_gmail_oauth(request: Request, current_user: User = Depends(get_
 def start_google_calendar_oauth(request: Request, current_user: User = Depends(get_current_user)):
     state = secrets.token_urlsafe(16)
     request.session["oauth_state_google_calendar"] = state
-    redirect_uri = str(request.url_for("google_calendar_callback"))
+    redirect_uri = f"{BACKEND_URL}/api/integrations/google/calendar/callback"
     url = _build_google_auth_url(redirect_uri, GOOGLE_CALENDAR_SCOPE, state)
     return RedirectResponse(url=url)
 
