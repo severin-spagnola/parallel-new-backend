@@ -52,6 +52,8 @@ from models import (
     RoomOut,
     RoomMemberOut,
     RoomMemberCreate,
+    InboxTaskOut,
+    InboxUpdateRequest,
 )
 
 from openai import OpenAI
@@ -1269,6 +1271,7 @@ def add_inbox(user_id: str, payload: InboxCreateRequest, request: Request, db: S
         source_message_id=payload.source_message_id,
         priority=payload.priority,
         tags=payload.tags,
+        pinned=payload.pinned,
         status="open",
         created_at=datetime.now(timezone.utc),
     )
@@ -1290,6 +1293,8 @@ def update_inbox(user_id: str, task_id: str, payload: InboxUpdateRequest, reques
 
     task.status = payload.status
     task.priority = payload.priority or task.priority
+    if payload.pinned is not None:
+        task.pinned = payload.pinned
 
     db.add(task)
     db.commit()
@@ -2115,6 +2120,67 @@ def maybe_send_approved_message(
     publish_status(room.id, "notification_sent", {"recipient": recipient.name})
     return bot_msg
 
+
+def auto_assign_tasks_from_message(
+    db: Session,
+    sender: UserORM,
+    room: RoomORM,
+    content: str,
+) -> None:
+    """
+    Heuristic: if message contains a teammate's name plus a directive verb,
+    create an inbox task + notification for that teammate.
+    """
+    if not getattr(sender, "org_id", None):
+        return
+    text_lower = (content or "").lower()
+    verbs = ["tell", "let", "notify", "ask", "remind", "ping", "inform", "message", "send"]
+    if not any(v in text_lower for v in verbs):
+        return
+
+    teammates = (
+        db.query(UserORM)
+        .filter(UserORM.org_id == sender.org_id)
+        .all()
+    )
+
+    created_any = False
+    now = datetime.now(timezone.utc)
+    for teammate in teammates:
+        if teammate.id == sender.id:
+            continue
+        name = (teammate.name or "").lower()
+        if not name or name not in text_lower:
+            continue
+
+        task = InboxTaskORM(
+            id=str(uuid.uuid4()),
+            user_id=teammate.id,
+            content=f"{sender.name or sender.email}: {content}",
+            room_id=room.id if room else None,
+            status="open",
+            priority=None,
+            tags=["auto"],
+            pinned=False,
+            created_at=now,
+        )
+        notif = NotificationORM(
+            id=str(uuid.uuid4()),
+            user_id=teammate.id,
+            type="task",
+            title=f"New task from {sender.name or sender.email}",
+            message=content,
+            task_id=task.id,
+            created_at=now,
+            is_read=False,
+        )
+        db.add(task)
+        db.add(notif)
+        created_any = True
+
+    if created_any:
+        db.commit()
+
 def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
     """
     Ensure each human user has exactly one AgentORM row
@@ -2171,6 +2237,12 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
     if handled:
         db.refresh(room)
         return room_to_response(db, room)
+    
+    # Heuristic auto task assignment based on message content
+    try:
+        auto_assign_tasks_from_message(db, user, room, payload.content)
+    except Exception as e:
+        logger.exception("Error in auto_assign_tasks_from_message: %s", e)
 
     # 2) Get or create this user's Rep
     agent = get_or_create_agent_for_user(db, user)

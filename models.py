@@ -247,6 +247,7 @@ class InboxTask(Base):
     status = Column(String, default="open")
     priority = Column(String, nullable=True)
     tags = Column(JSON, default=list)
+    pinned = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.now(timezone.utc))
 
     user = relationship("User", back_populates="inbox_tasks")
@@ -401,6 +402,7 @@ class InboxCreateRequest(BaseModel):
     source_message_id: Optional[str] = None
     priority: Optional[str] = None
     tags: List[str] = []
+    pinned: bool = False
 
 class RoleUpdate(BaseModel):
     role: str
@@ -424,6 +426,26 @@ class TaskOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+class InboxTaskOut(BaseModel):
+    id: str
+    user_id: str
+    content: str
+    status: str
+    priority: Optional[str] = None
+    tags: List[str] = []
+    pinned: bool = False
+    room_id: Optional[str] = None
+    source_message_id: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class InboxUpdateRequest(BaseModel):
+    status: str
+    priority: Optional[str] = None
+    pinned: Optional[bool] = None
 
 class NotificationOut(BaseModel):
     id: str
