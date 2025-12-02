@@ -381,6 +381,8 @@ class AuthLoginRequest(BaseModel):
 class CreateRoomResponse(BaseModel):
     room_id: str
     room_name: str
+    id: Optional[str] = None
+    name: Optional[str] = None
 
 class MessageOut(BaseModel):
     id: str

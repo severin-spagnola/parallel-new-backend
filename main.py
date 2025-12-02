@@ -997,7 +997,12 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
     db.commit()
     db.refresh(room)
 
-    return CreateRoomResponse(room_id=room.id, room_name=room.name)
+    return {
+        "room_id": room.id,
+        "room_name": room.name,
+        "id": room.id,
+        "name": room.name,
+    }
 
 @api_router.get("/rooms/{room_id}", response_model=RoomResponse)
 def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
@@ -2449,13 +2454,17 @@ async def delete_room(
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
     
-    # Check if user owns the org
-    org = db.query(OrganizationORM).filter(
-        OrganizationORM.id == room.org_id,
-        OrganizationORM.owner_user_id == current_user.id
-    ).first()
-    
-    if not org:
+    # Check org match
+    if getattr(current_user, "org_id", None) != room.org_id:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this room")
+
+    # Only org owner or managers (backend permission) can delete
+    perms = getattr(current_user, "permissions", {}) or {}
+    is_owner = False
+    if getattr(room, "org_id", None):
+        org = db.query(OrganizationORM).filter(OrganizationORM.id == room.org_id).first()
+        is_owner = org and org.owner_user_id == current_user.id
+    if not (is_owner or perms.get("backend")):
         raise HTTPException(status_code=403, detail="Not authorized to delete this room")
     
     # Don't allow deleting the "team" room
@@ -2466,6 +2475,7 @@ async def delete_room(
     db.query(MessageORM).filter(MessageORM.room_id == room_id).delete()
     db.query(MemoryORM).filter(MemoryORM.room_id == room_id).delete()
     db.query(InboxTaskORM).filter(InboxTaskORM.room_id == room_id).delete()
+    db.query(RoomMemberORM).filter(RoomMemberORM.room_id == room_id).delete()
     
     # Delete room
     db.delete(room)
