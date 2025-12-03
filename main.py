@@ -385,32 +385,52 @@ def _check_brief_integrations(db: Session, user_id: str):
     if missing:
         raise MissingIntegrationsError(missing)
 
-
-def generate_daily_brief_stub(user: UserORM) -> dict:
+def generate_daily_brief(user: UserORM, db: Session) -> dict:
     logger.info(f"Starting brief generation for user {user.id}")
     now = datetime.now(timezone.utc)
     today = now.date().isoformat()
-    def stub(title: str):
-        return [{"title": title, "summary": "Coming soon"}]
+    
+    # Import your services
+    from app.services.gmail import fetch_unread_emails
+    from app.services.calendar import fetch_upcoming_events
+    
+    # Fetch REAL data
+    try:
+        emails = fetch_unread_emails(user, db)
+        logger.info(f"Fetched {len(emails)} emails")
+    except Exception as e:
+        logger.error(f"Failed to fetch emails: {e}")
+        emails = []
+    
+    try:
+        calendar_events = fetch_upcoming_events(user, db)
+        logger.info(f"Fetched {len(calendar_events)} calendar events")
+    except Exception as e:
+        logger.error(f"Failed to fetch calendar: {e}")
+        calendar_events = []
+    
+    # Format the real data
     personal = {
-        "top_priority_items": stub("Top priority"),
-        "unread_email_summary": stub("Unread email summary"),
-        "calendar_summary": stub("Calendar summary"),
-        "mentions_summary": stub("Mentions"),
-        "suggested_actions": stub("Suggested actions"),
+        "emails": emails,  # Real Gmail data
+        "calendar": calendar_events,  # Real Calendar data
+        "tasks": [],  # TODO: Implement later
+        "priorities": [],  # TODO: AI-generated priorities
     }
+    
     org = {
-        "top_org_risks": stub("Org risks"),
-        "department_statuses": stub("Department status"),
-        "bottlenecks": stub("Bottlenecks"),
-        "org_activity_summary": stub("Org activity"),
+        "top_org_risks": [{"title": "Org risks", "summary": "Coming soon"}],
+        "department_statuses": [{"title": "Department status", "summary": "Coming soon"}],
+        "bottlenecks": [{"title": "Bottlenecks", "summary": "Coming soon"}],
+        "org_activity_summary": [{"title": "Org activity", "summary": "Coming soon"}],
     }
+    
     outbound = {
-        "at_risk_clients": stub("At-risk clients"),
-        "client_opportunities": stub("Client opportunities"),
-        "external_triggers": stub("External triggers"),
-        "outbound_recommendations": stub("Recommendations"),
+        "at_risk_clients": [{"title": "At-risk clients", "summary": "Coming soon"}],
+        "client_opportunities": [{"title": "Client opportunities", "summary": "Coming soon"}],
+        "external_triggers": [{"title": "External triggers", "summary": "Coming soon"}],
+        "outbound_recommendations": [{"title": "Recommendations", "summary": "Coming soon"}],
     }
+    
     return {
         "date": today,
         "generated_at": now.isoformat(),
@@ -2964,7 +2984,7 @@ def get_daily_brief(
         raise HTTPException(status_code=500, detail=str(exc))
 
     logger.info("Generating new brief...")
-    summary = generate_daily_brief_stub(current_user)
+    summary = generate_daily_brief(current_user, db)
     logger.info(f"Brief generated with {len(summary.get('personal', {}).get('emails', []))} emails, {len(summary.get('personal', {}).get('calendar', []))} calendar events")
 
     if brief:
