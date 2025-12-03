@@ -72,22 +72,28 @@ def org_graph(
     for room_id, user_id in memberships:
         members_by_room.setdefault(room_id, []).append(user_id)
 
-    nodes = []
+    nodes_map = {}
     for r in rooms:
+        canonical = (r.name or "").strip().lower()
         fires = int(fires_by_room.get(r.id, 0))
         sentiment = 0.5  # placeholder
         overdue = 0
         status = _compute_status(fires, overdue)
-        nodes.append(
-            {
-                "id": r.id,
+        if canonical not in nodes_map:
+            nodes_map[canonical] = {
+                "id": canonical or r.id,
                 "name": r.name,
                 "fires": fires,
                 "sentiment": sentiment,
                 "overdue": overdue,
                 "status": status,
             }
-        )
+        else:
+            # merge fires status if duplicate name casing
+            nodes_map[canonical]["fires"] += fires
+            nodes_map[canonical]["status"] = _compute_status(nodes_map[canonical]["fires"], overdue)
+
+    nodes = list(nodes_map.values())
 
     edges = []
     room_list = list(rooms)
@@ -103,8 +109,14 @@ def org_graph(
             denom = max(len(members_a), len(members_b))
             weight = (len(overlap) / denom) if denom else 0
             if weight > 0:
+                from_id = (a.name or "").strip().lower() or a.id
+                to_id = (b.name or "").strip().lower() or b.id
                 edges.append(
-                    {"source": a.id, "target": b.id, "weight": weight}
+                    {"from_room_id": from_id, "to_room_id": to_id, "weight": weight}
                 )
 
-    return {"nodes": nodes, "edges": edges}
+    return {
+        "legend": "Edges represent dependencies between rooms. weight is a normalized value between 0 and 1.",
+        "nodes": nodes,
+        "edges": edges,
+    }

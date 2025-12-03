@@ -54,6 +54,7 @@ from models import (
     RoomMemberCreate,
     InboxTaskOut,
     InboxUpdateRequest,
+    DailyBrief as DailyBriefORM,
 )
 
 from openai import OpenAI
@@ -61,8 +62,6 @@ from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
 from dotenv import load_dotenv
 from urllib.parse import urlencode
 from app.api import org_graph, org_stats, outbound, admin
-from app.api import briefs
-# from app.api.briefs import generate_daily_brief, MissingIntegrationsError
 
 load_dotenv()
 
@@ -70,6 +69,7 @@ import logging
 
 logger = logging.getLogger("parallel-backend")
 logger.setLevel(logging.INFO)
+import re
 
 # ============================================================
 
@@ -209,6 +209,18 @@ GOOGLE_GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 ALLOWED_INTEGRATION_PROVIDERS = {"google_gmail", "google_calendar"}
+SELF_REMINDER_PATTERNS = [
+    r"\bremind me to (.+)",
+    r"\bremind myself to (.+)",
+    r"\bdon't let me forget to (.+)",
+    r"\bmake sure i (.+)",
+]
+TEAMMATE_REMINDER_PATTERNS = [
+    r"\bremind\s+(?P<name>[A-Z][a-z]+)\s+to\s+(?P<body>.+)",
+    r"\bnotify\s+(?P<name>[A-Z][a-z]+)\s+to\s+(?P<body>.+)",
+    r"\btell\s+(?P<name>[A-Z][a-z]+)\s+to\s+(?P<body>.+)",
+    r"\bping\s+(?P<name>[A-Z][a-z]+)\s+to\s+(?P<body>.+)",
+]
 
 def build_system_context(db: Session, room: RoomORM) -> str:
     """
@@ -339,6 +351,73 @@ def get_valid_access_token(
     db.refresh(acct)
     return acct.access_token
 
+
+class MissingIntegrationsError(Exception):
+    def __init__(self, missing: List[str]):
+        super().__init__("missing_integrations")
+        self.missing = missing
+
+
+def _check_brief_integrations(db: Session, user_id: str):
+    missing = []
+    gmail = (
+        db.query(ExternalAccountORM)
+        .filter(
+            ExternalAccountORM.user_id == user_id,
+            ExternalAccountORM.provider == "google_gmail",
+            ExternalAccountORM.access_token.isnot(None),
+        )
+        .first()
+    )
+    cal = (
+        db.query(ExternalAccountORM)
+        .filter(
+            ExternalAccountORM.user_id == user_id,
+            ExternalAccountORM.provider == "google_calendar",
+            ExternalAccountORM.access_token.isnot(None),
+        )
+        .first()
+    )
+    if not gmail:
+        missing.append("gmail")
+    if not cal:
+        missing.append("calendar")
+    if missing:
+        raise MissingIntegrationsError(missing)
+
+
+def generate_daily_brief_stub(user: UserORM) -> dict:
+    now = datetime.now(timezone.utc)
+    today = now.date().isoformat()
+    def stub(title: str):
+        return [{"title": title, "summary": "Coming soon"}]
+    personal = {
+        "top_priority_items": stub("Top priority"),
+        "unread_email_summary": stub("Unread email summary"),
+        "calendar_summary": stub("Calendar summary"),
+        "mentions_summary": stub("Mentions"),
+        "suggested_actions": stub("Suggested actions"),
+    }
+    org = {
+        "top_org_risks": stub("Org risks"),
+        "department_statuses": stub("Department status"),
+        "bottlenecks": stub("Bottlenecks"),
+        "org_activity_summary": stub("Org activity"),
+    }
+    outbound = {
+        "at_risk_clients": stub("At-risk clients"),
+        "client_opportunities": stub("Client opportunities"),
+        "external_triggers": stub("External triggers"),
+        "outbound_recommendations": stub("Recommendations"),
+    }
+    return {
+        "date": today,
+        "generated_at": now.isoformat(),
+        "personal": personal,
+        "org": org,
+        "outbound": outbound,
+    }
+
 import inspect
 
 @api_router.get("/org/me", response_model=OrgOut)
@@ -408,6 +487,13 @@ You DO NOT have access to:
 If you are asked what a teammate did, said, or asked, and that is not
 explicitly visible in the room context, you MUST answer that you do not know.
 Do NOT invent or guess teammate behavior or questions.
+
+You are the Parallel workspace assistant. The backend automatically creates inbox
+tasks and notifications based on what the user writes (for themselves and their teammates).
+When a user says "remind me ...", "notify X ...", "tell Y ...", you should answer as if
+a reminder/message task will be created in their Parallel inbox. Never tell the user to
+"set a reminder on their phone" or that you "can't send notifications". Instead, confirm
+briefly (e.g., "Got it — I've added a reminder to your Parallel inbox.")
 """.strip()
 
     rep_block = f"""
@@ -833,6 +919,18 @@ def ensure_admin_org(db: Session, user: UserORM) -> OrganizationORM | None:
     db.refresh(user)
     db.refresh(org)
     return org
+
+
+def _find_user_by_first_name(name: str, org_users: list[UserORM]) -> UserORM | None:
+    if not name:
+        return None
+    target = name.strip().lower()
+    for u in org_users:
+        first_attr = getattr(u, "first_name", None)
+        first_token = (first_attr or (u.name.split()[0] if (u.name or "").strip() else "")).strip().lower()
+        if first_token == target:
+            return u
+    return None
 
 @api_router.get("/me")
 def read_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -2125,7 +2223,8 @@ def auto_assign_tasks_from_message(
     db: Session,
     sender: UserORM,
     room: RoomORM,
-    content: str,
+    message: MessageORM,
+    org_users: list[UserORM],
 ) -> None:
     """
     Heuristic: if message contains a teammate's name plus a directive verb,
@@ -2133,20 +2232,96 @@ def auto_assign_tasks_from_message(
     """
     if not getattr(sender, "org_id", None):
         return
-    text_lower = (content or "").lower()
+    content = message.content or ""
+    text_lower = content.lower()
+
+    # 1) Self-reminders
+    for pattern in SELF_REMINDER_PATTERNS:
+        m = re.search(pattern, text_lower, flags=re.IGNORECASE)
+        if m:
+            reminder_body = (m.group(1) or "").strip()
+            if not reminder_body:
+                break
+            task_content = f"Reminder: {reminder_body}"
+            now = datetime.now(timezone.utc)
+            task = InboxTaskORM(
+                id=str(uuid.uuid4()),
+                user_id=sender.id,
+                content=task_content,
+                room_id=room.id if room else None,
+                source_message_id=message.id if message else None,
+                status="open",
+                priority="normal",
+                tags=["auto", "self-reminder"],
+                pinned=False,
+                created_at=now,
+            )
+            notif = NotificationORM(
+                id=str(uuid.uuid4()),
+                user_id=sender.id,
+                type="task",
+                title="New reminder",
+                message=task_content,
+                task_id=task.id,
+                created_at=now,
+                is_read=False,
+            )
+            db.add(task)
+            db.add(notif)
+            db.commit()
+            break
+
+    # 2) Teammate reminders / notifications via explicit patterns
+    for pattern in TEAMMATE_REMINDER_PATTERNS:
+        m = re.search(pattern, content, flags=re.IGNORECASE)
+        if not m:
+            continue
+        raw_name = m.group("name")
+        body = (m.group("body") or "").strip()
+        if not raw_name or not body:
+            continue
+
+        target_user = _find_user_by_first_name(raw_name, org_users)
+        if not target_user:
+            continue
+
+        sender_label = getattr(sender, "name", None) or getattr(sender, "email", "") or "Someone"
+        task_content = f"From {sender_label}: {body}"
+        now = datetime.now(timezone.utc)
+        task = InboxTaskORM(
+            id=str(uuid.uuid4()),
+            user_id=target_user.id,
+            content=task_content,
+            room_id=room.id if room else None,
+            source_message_id=message.id if message else None,
+            status="open",
+            priority="normal",
+            tags=["auto", "teammate-reminder"],
+            pinned=False,
+            created_at=now,
+        )
+        notif = NotificationORM(
+            id=str(uuid.uuid4()),
+            user_id=target_user.id,
+            type="task",
+            title=f"New task from {sender_label}",
+            message=body,
+            task_id=task.id,
+            created_at=now,
+            is_read=False,
+        )
+        db.add(task)
+        db.add(notif)
+        db.commit()
+        return
+
     verbs = ["tell", "let", "notify", "ask", "remind", "ping", "inform", "message", "send"]
     if not any(v in text_lower for v in verbs):
         return
 
-    teammates = (
-        db.query(UserORM)
-        .filter(UserORM.org_id == sender.org_id)
-        .all()
-    )
-
     created_any = False
     now = datetime.now(timezone.utc)
-    for teammate in teammates:
+    for teammate in org_users:
         if teammate.id == sender.id:
             continue
         name = (teammate.name or "").lower()
@@ -2240,7 +2415,12 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
     
     # Heuristic auto task assignment based on message content
     try:
-        auto_assign_tasks_from_message(db, user, room, payload.content)
+        teammates = (
+            db.query(UserORM)
+            .filter(UserORM.org_id == user.org_id)
+            .all()
+        )
+        auto_assign_tasks_from_message(db, user, room, user_msg, teammates)
     except Exception as e:
         logger.exception("Error in auto_assign_tasks_from_message: %s", e)
 
@@ -2733,6 +2913,66 @@ def update_user_permissions(
 
     # 5) Return in the same shape as /me / /team
     return user_to_dict(user)
+
+
+# Daily brief inline route (consolidated)
+@api_router.get("/brief/daily")
+def get_daily_brief(
+    request: Request,
+    force: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    today = datetime.now(timezone.utc).date()
+
+    brief = (
+        db.query(DailyBriefORM)
+        .filter(DailyBriefORM.user_id == current_user.id, DailyBriefORM.date == today)
+        .first()
+    )
+
+    if brief and not force:
+        summary = brief.summary_json or {}
+        return {
+            "date": brief.date.isoformat(),
+            "generated_at": brief.generated_at.isoformat() if brief.generated_at else None,
+            "personal": summary.get("personal", {}),
+            "org": summary.get("org", {}),
+            "outbound": summary.get("outbound", {}),
+        }
+
+    try:
+        _check_brief_integrations(db, current_user.id)
+    except MissingIntegrationsError as mie:
+        return {"error": "missing_integrations", "missing": mie.missing}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    summary = generate_daily_brief_stub(current_user)
+
+    if brief:
+        brief.summary_json = summary
+        brief.generated_at = datetime.now(timezone.utc)
+    else:
+        brief = DailyBriefORM(
+            id=str(uuid.uuid4()),
+            user_id=current_user.id,
+            org_id=getattr(current_user, "org_id", None),
+            date=today,
+            summary_json=summary,
+            generated_at=datetime.now(timezone.utc),
+        )
+        db.add(brief)
+    db.commit()
+
+    return {
+        "date": summary.get("date"),
+        "generated_at": summary.get("generated_at"),
+        "personal": summary.get("personal", {}),
+        "org": summary.get("org", {}),
+        "outbound": summary.get("outbound", {}),
+    }
 
 @app.on_event("startup")
 def on_startup():
