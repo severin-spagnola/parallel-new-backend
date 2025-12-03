@@ -409,12 +409,14 @@ def generate_daily_brief(user: UserORM, db: Session) -> dict:
         logger.error(f"Failed to fetch calendar: {e}")
         calendar_events = []
     
-    # Format the real data
+    # Format to match frontend expectations
     personal = {
-        "emails": emails,  # Real Gmail data
-        "calendar": calendar_events,  # Real Calendar data
-        "tasks": [],  # TODO: Implement later
+        "unread_emails": emails,  # ← Changed from "emails" to "unread_emails"
+        "calendar": calendar_events,  # ← Keep this as fallback
+        "upcoming_meetings": calendar_events,  # ← Also provide this
         "priorities": [],  # TODO: AI-generated priorities
+        "mentions": [],  # TODO: Extract @mentions from chat
+        "actions": [],  # TODO: AI-suggested actions
     }
     
     org = {
