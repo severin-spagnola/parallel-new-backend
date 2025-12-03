@@ -387,6 +387,7 @@ def _check_brief_integrations(db: Session, user_id: str):
 
 
 def generate_daily_brief_stub(user: UserORM) -> dict:
+    logger.info(f"Starting brief generation for user {user.id}")
     now = datetime.now(timezone.utc)
     today = now.date().isoformat()
     def stub(title: str):
@@ -2923,8 +2924,6 @@ def update_user_permissions(
     # 5) Return in the same shape as /me / /team
     return user_to_dict(user)
 
-
-# Daily brief inline route (consolidated)
 @api_router.get("/brief/daily")
 def get_daily_brief(
     request: Request,
@@ -2932,6 +2931,7 @@ def get_daily_brief(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    logger.info(f"Daily brief requested for user {current_user.id}, force={force}")
     current_user = require_user(request, db)
     today = datetime.now(timezone.utc).date()
 
@@ -2942,6 +2942,7 @@ def get_daily_brief(
     )
 
     if brief and not force:
+        logger.info(f"Returning cached brief from {brief.generated_at}")
         summary = brief.summary_json or {}
         return {
             "date": brief.date.isoformat(),
@@ -2951,18 +2952,25 @@ def get_daily_brief(
             "outbound": summary.get("outbound", {}),
         }
 
+    logger.info("No cached brief found or force=True, checking integrations...")
     try:
         _check_brief_integrations(db, current_user.id)
+        logger.info("Integrations check passed")
     except MissingIntegrationsError as mie:
+        logger.warning(f"Missing integrations: {mie.missing}")
         return {"error": "missing_integrations", "missing": mie.missing}
     except Exception as exc:
+        logger.error(f"Integration check failed: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(exc))
 
+    logger.info("Generating new brief...")
     summary = generate_daily_brief_stub(current_user)
+    logger.info(f"Brief generated with {len(summary.get('personal', {}).get('emails', []))} emails, {len(summary.get('personal', {}).get('calendar', []))} calendar events")
 
     if brief:
         brief.summary_json = summary
         brief.generated_at = datetime.now(timezone.utc)
+        logger.info("Updated existing brief")
     else:
         brief = DailyBriefORM(
             id=str(uuid.uuid4()),
@@ -2973,6 +2981,7 @@ def get_daily_brief(
             generated_at=datetime.now(timezone.utc),
         )
         db.add(brief)
+        logger.info("Created new brief")
     db.commit()
 
     return {
@@ -2982,6 +2991,8 @@ def get_daily_brief(
         "org": summary.get("org", {}),
         "outbound": summary.get("outbound", {}),
     }
+
+
 
 @app.on_event("startup")
 def on_startup():
