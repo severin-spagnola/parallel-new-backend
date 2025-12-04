@@ -23,6 +23,7 @@ from models import (
     UserCredential as UserCredentialORM,
     Organization as OrganizationORM,
     Room as RoomORM,
+    ChatInstance as ChatInstanceORM,
     Message as MessageORM,
     InboxTask as InboxTaskORM,
     Notification as NotificationORM,
@@ -42,8 +43,10 @@ from models import (
     TaskUpdate,
     CreateRoomRequest,
     CreateRoomResponse,
+    CreateChatInstanceRequest,
     MemoryQueryRequest,
     MessageOut,
+    ChatInstanceOut,
     OrgOut,
     OrgMemberOut,
     UserOut,
@@ -152,6 +155,8 @@ class AskModeRequest(BaseModel):
 class RoomResponse(BaseModel):
     room_id: str
     room_name: str
+    active_chat_id: Optional[str] = None
+    active_chat_name: Optional[str] = None
     project_summary: str
     memory_summary: str
     memory_count: int
@@ -159,6 +164,11 @@ class RoomResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class ChatMessagesResponse(BaseModel):
+    chat: ChatInstanceOut
+    messages: List[MessageOut]
 
 class InboxUpdateRequest(BaseModel):
     status: Literal["open", "done", "archived"]
@@ -202,7 +212,7 @@ def get_db():
 
 from textwrap import dedent
 
-MAX_CONTEXT_MESSAGES = 30  # last 30 messages per room
+MAX_CONTEXT_MESSAGES = 30  # last 30 messages per chat instance
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
@@ -222,18 +232,24 @@ TEAMMATE_REMINDER_PATTERNS = [
     r"\bping\s+(?P<name>[A-Z][a-z]+)\s+to\s+(?P<body>.+)",
 ]
 
-def build_system_context(db: Session, room: RoomORM) -> str:
+def build_system_context(
+    db: Session,
+    room: RoomORM,
+    chat_instance: ChatInstanceORM | None = None,
+) -> str:
     """
     Super minimal context:
-    - Only messages from THIS room.
+    - Only messages from THIS room / chat instance.
     - No org-wide summaries.
     - No teammate activity blobs.
     """
 
+    query = db.query(MessageORM).filter(MessageORM.room_id == room.id)
+    if chat_instance:
+        query = query.filter(MessageORM.chat_instance_id == chat_instance.id)
+
     messages = (
-        db.query(MessageORM)
-        .filter(MessageORM.room_id == room.id)
-        .order_by(MessageORM.created_at.asc())
+        query.order_by(MessageORM.created_at.asc())
         .limit(MAX_CONTEXT_MESSAGES)
         .all()
     )
@@ -251,6 +267,10 @@ def build_system_context(db: Session, room: RoomORM) -> str:
 
     transcript = "\n".join(lines) if lines else "(no prior messages in this room yet)"
 
+    chat_label = ""
+    if chat_instance:
+        chat_label = f"\n- chat_id: {chat_instance.id}\n- chat_name: {chat_instance.name}"
+
     ctx = dedent(
         f"""
         You are inside a shared project room.
@@ -258,8 +278,9 @@ def build_system_context(db: Session, room: RoomORM) -> str:
         Room metadata:
         - room_id: {room.id}
         - room_name: {room.name or "(unnamed room)"}
+        {chat_label}
 
-        Below is the recent message history for THIS room only:
+        Below is the recent message history for THIS room/chat only:
 
         --- ROOM MESSAGES START ---
         {transcript}
@@ -471,6 +492,7 @@ def build_system_prompt_for_room(
     room: RoomORM,
     user: UserORM,
     mode: str = "self",
+    chat_instance: ChatInstanceORM | None = None,
 ) -> str:
     """
     Stage-1: minimal, safe system prompt.
@@ -493,7 +515,7 @@ def build_system_prompt_for_room(
     # This MUST only include:
     # - this room's messages
     # - this room's project/memory summary (if any)
-    base_ctx = build_system_context(db, room)
+    base_ctx = build_system_context(db, room, chat_instance)
 
     system_header = """
 SYSTEM_VERSION_TAG: PARALLEL_V2_NO_TEAM_SUMMARY
@@ -583,6 +605,7 @@ def hash_password(password: str) -> str:
 def to_message_out(m: MessageORM) -> MessageOut:
     return MessageOut(
         id=m.id,
+        chat_instance_id=m.chat_instance_id,
         sender_id=m.sender_id,
         sender_name=m.sender_name,
         role=m.role,
@@ -590,19 +613,103 @@ def to_message_out(m: MessageORM) -> MessageOut:
         created_at=m.created_at,
     )
 
-def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
-    messages = (
-        db.query(MessageORM)
-        .filter(MessageORM.room_id == room.id)
-        .order_by(MessageORM.created_at.asc())
-        .all()
+
+def get_default_chat_instance(
+    db: Session,
+    room: RoomORM,
+    created_by_user_id: Optional[str] = None,
+) -> ChatInstanceORM:
+    """
+    Return the default chat instance for a room.
+    Prefers a chat named 'General', otherwise falls back to the first created chat.
+    Creates a General chat if none exist.
+    """
+    general = (
+        db.query(ChatInstanceORM)
+        .filter(
+            ChatInstanceORM.room_id == room.id,
+            func.lower(ChatInstanceORM.name) == "general",
+        )
+        .first()
     )
+    if general:
+        return general
+
+    existing = (
+        db.query(ChatInstanceORM)
+        .filter(ChatInstanceORM.room_id == room.id)
+        .order_by(ChatInstanceORM.created_at.asc())
+        .first()
+    )
+    if existing:
+        return existing
+
+    chat = ChatInstanceORM(
+        id=str(uuid.uuid4()),
+        room_id=room.id,
+        name="General",
+        created_by_user_id=created_by_user_id,
+        created_at=datetime.now(timezone.utc),
+        last_message_at=None,
+    )
+    db.add(chat)
+    db.commit()
+    db.refresh(chat)
+    return chat
+
+
+def to_chat_instance_out(db: Session, chat: ChatInstanceORM) -> ChatInstanceOut:
+    message_count = (
+        db.query(MessageORM)
+        .filter(MessageORM.chat_instance_id == chat.id)
+        .count()
+    )
+    return ChatInstanceOut(
+        id=chat.id,
+        room_id=chat.room_id,
+        name=chat.name,
+        created_by_user_id=chat.created_by_user_id,
+        created_at=chat.created_at,
+        last_message_at=chat.last_message_at,
+        message_count=message_count,
+    )
+
+
+def require_chat_access(
+    db: Session,
+    user: UserORM,
+    chat_id: str,
+) -> tuple[ChatInstanceORM, RoomORM]:
+    chat = db.get(ChatInstanceORM, chat_id)
+    if not chat:
+        raise HTTPException(404, "Chat not found")
+
+    room = db.get(RoomORM, chat.room_id)
+    if not room:
+        raise HTTPException(404, "Room not found for chat")
+
+    ensure_room_access(db, user, room)
+    return chat, room
+
+def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
+    chat = get_default_chat_instance(db, room)
+
+    messages = []
+    if chat:
+        messages = (
+            db.query(MessageORM)
+            .filter(MessageORM.chat_instance_id == chat.id)
+            .order_by(MessageORM.created_at.asc())
+            .all()
+        )
     memory_count = (
         db.query(MemoryORM).filter(MemoryORM.room_id == room.id).count()
     )
     return RoomResponse(
         room_id=room.id,
         room_name=room.name,
+        active_chat_id=chat.id if chat else None,
+        active_chat_name=chat.name if chat else None,
         project_summary=room.project_summary or "",
         memory_summary=room.memory_summary or "",
         memory_count=memory_count,
@@ -1070,6 +1177,9 @@ def ensure_room_access(
     - If it belongs to a different org, forbid access.
     """
 
+    if room is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
     org = get_or_create_org_for_user(db, user)
 
     # Attach unowned room to this org
@@ -1126,6 +1236,16 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
     )
     db.add(membership)
 
+    default_chat = ChatInstanceORM(
+        id=str(uuid.uuid4()),
+        room_id=room.id,
+        name="General",
+        created_by_user_id=user.id,
+        created_at=datetime.now(timezone.utc),
+        last_message_at=None,
+    )
+    db.add(default_chat)
+
     db.commit()
     db.refresh(room)
 
@@ -1134,6 +1254,7 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
         "room_name": room.name,
         "id": room.id,
         "name": room.name,
+        "default_chat_id": default_chat.id,
     }
 
 @api_router.get("/rooms/{room_id}", response_model=RoomResponse)
@@ -1142,6 +1263,145 @@ def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
     return room_to_response(db, room)
+
+
+@api_router.get("/rooms/{room_id}/chats", response_model=List[ChatInstanceOut])
+def list_room_chats(room_id: str, request: Request, db: Session = Depends(get_db)):
+    user = require_current_user(request, db)
+    room = db.get(RoomORM, room_id)
+    room = ensure_room_access(db, user, room)
+
+    # Ensure there's at least one chat (General) available
+    get_default_chat_instance(db, room, created_by_user_id=user.id)
+
+    chats = (
+        db.query(ChatInstanceORM)
+        .filter(ChatInstanceORM.room_id == room.id)
+        .order_by(
+            ChatInstanceORM.last_message_at.desc().nullslast(),
+            ChatInstanceORM.created_at.desc(),
+        )
+        .all()
+    )
+
+    return [to_chat_instance_out(db, chat) for chat in chats]
+
+
+@api_router.post("/rooms/{room_id}/chats", response_model=ChatInstanceOut)
+def create_chat_instance(
+    room_id: str,
+    payload: CreateChatInstanceRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_current_user(request, db)
+    room = db.get(RoomORM, room_id)
+    room = ensure_room_access(db, user, room)
+
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Chat name is required")
+
+    existing = (
+        db.query(ChatInstanceORM)
+        .filter(
+            ChatInstanceORM.room_id == room.id,
+            func.lower(ChatInstanceORM.name) == name.lower(),
+        )
+        .first()
+    )
+    if existing:
+        raise HTTPException(status_code=400, detail="A chat with that name already exists in this room")
+
+    chat = ChatInstanceORM(
+        id=str(uuid.uuid4()),
+        room_id=room.id,
+        name=name,
+        created_by_user_id=user.id,
+        created_at=datetime.now(timezone.utc),
+        last_message_at=None,
+    )
+    db.add(chat)
+    db.commit()
+    db.refresh(chat)
+    return to_chat_instance_out(db, chat)
+
+
+@api_router.delete("/chats/{chat_id}", status_code=204)
+def delete_chat_instance(
+    chat_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_current_user(request, db)
+    chat = db.get(ChatInstanceORM, chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+
+    room = db.get(RoomORM, chat.room_id)
+    room = ensure_room_access(db, user, room)
+
+    remaining = (
+        db.query(ChatInstanceORM)
+        .filter(ChatInstanceORM.room_id == room.id, ChatInstanceORM.id != chat.id)
+        .count()
+    )
+    if remaining == 0:
+        raise HTTPException(status_code=400, detail="Cannot delete the last chat in a room")
+
+    db.query(MessageORM).filter(MessageORM.chat_instance_id == chat.id).delete()
+    db.delete(chat)
+    db.commit()
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@api_router.get("/chats/{chat_id}/messages", response_model=ChatMessagesResponse)
+def get_chat_messages(
+    chat_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_current_user(request, db)
+    chat, room = require_chat_access(db, user, chat_id)
+
+    messages = (
+        db.query(MessageORM)
+        .filter(MessageORM.chat_instance_id == chat.id)
+        .order_by(MessageORM.created_at.asc())
+        .all()
+    )
+
+    return ChatMessagesResponse(
+        chat=to_chat_instance_out(db, chat),
+        messages=[to_message_out(m) for m in messages],
+    )
+
+
+@api_router.post("/chats/{chat_id}/messages", response_model=ChatMessagesResponse)
+def post_chat_message(
+    chat_id: str,
+    payload: AskModeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_current_user(request, db)
+    chat, room = require_chat_access(db, user, chat_id)
+
+    process_chat_message(db, room, chat, user, payload)
+    db.refresh(chat)
+
+    messages = (
+        db.query(MessageORM)
+        .filter(MessageORM.chat_instance_id == chat.id)
+        .order_by(MessageORM.created_at.asc())
+        .all()
+    )
+
+    return ChatMessagesResponse(
+        chat=to_chat_instance_out(db, chat),
+        messages=[to_message_out(m) for m in messages],
+    )
 
 CANONICAL_ROOMS = {
     "engineering": "Engineering Room",
@@ -2155,6 +2415,7 @@ CONFIRM_PHRASES = [
 def maybe_send_approved_message(
     db: Session,
     room: RoomORM,
+    chat_instance: ChatInstanceORM,
     user: UserORM,
     latest_text: str,
 ) -> Optional[MessageORM]:
@@ -2170,12 +2431,11 @@ def maybe_send_approved_message(
         return None
 
     # Look at the most recent assistant message in this room
-    last_assistant = (
-        db.query(MessageORM)
-        .filter(MessageORM.room_id == room.id, MessageORM.role == "assistant")
-        .order_by(MessageORM.created_at.desc())
-        .first()
-    )
+    last_assistant = db.query(MessageORM).filter(
+        MessageORM.room_id == room.id,
+        MessageORM.chat_instance_id == chat_instance.id,
+        MessageORM.role == "assistant",
+    ).order_by(MessageORM.created_at.desc()).first()
     if not last_assistant or not last_assistant.content:
         return None
 
@@ -2208,6 +2468,7 @@ def maybe_send_approved_message(
         bot_msg = MessageORM(
             id=str(uuid.uuid4()),
             room_id=room.id,
+            chat_instance_id=chat_instance.id,
             sender_id="agent:coordinator",
             sender_name="Coordinator",
             role="assistant",
@@ -2219,6 +2480,7 @@ def maybe_send_approved_message(
             created_at=datetime.now(timezone.utc),
         )
         db.add(bot_msg)
+        chat_instance.last_message_at = bot_msg.created_at
         db.commit()
         return bot_msg
 
@@ -2238,6 +2500,7 @@ def maybe_send_approved_message(
     bot_msg = MessageORM(
         id=str(uuid.uuid4()),
         room_id=room.id,
+        chat_instance_id=chat_instance.id,
         sender_id="agent:coordinator",
         sender_name="Coordinator",
         role="assistant",
@@ -2246,6 +2509,7 @@ def maybe_send_approved_message(
     )
     db.add(bot_msg)
 
+    chat_instance.last_message_at = bot_msg.created_at
     db.commit()
     publish_status(room.id, "notification_sent", {"recipient": recipient.name})
     return bot_msg
@@ -2388,6 +2652,102 @@ def auto_assign_tasks_from_message(
     if created_any:
         db.commit()
 
+
+def process_chat_message(
+    db: Session,
+    room: RoomORM,
+    chat: ChatInstanceORM,
+    user: UserORM,
+    payload: AskModeRequest,
+) -> tuple[MessageORM, Optional[MessageORM]]:
+    """
+    Save a user message to a chat instance and optionally create an assistant reply.
+    Returns (user_message, assistant_message | None).
+    """
+    user_msg = MessageORM(
+        id=str(uuid.uuid4()),
+        room_id=room.id,
+        chat_instance_id=chat.id,
+        sender_id=f"user:{user.id}",
+        sender_name=user.name,
+        role="user",
+        content=payload.content,
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(user_msg)
+    chat.last_message_at = user_msg.created_at
+    db.commit()
+
+    try:
+        handled = maybe_send_approved_message(db, room, chat, user, payload.content)
+    except Exception as e:
+        logger.exception("Error in maybe_send_approved_message: %s", e)
+        handled = None
+
+    if handled:
+        db.refresh(chat)
+        db.refresh(user_msg)
+        return user_msg, handled
+
+    try:
+        teammates = (
+            db.query(UserORM)
+            .filter(UserORM.org_id == user.org_id)
+            .all()
+        )
+        auto_assign_tasks_from_message(db, user, room, user_msg, teammates)
+    except Exception as e:
+        logger.exception("Error in auto_assign_tasks_from_message: %s", e)
+
+    agent = get_or_create_agent_for_user(db, user)
+
+    base_system_prompt = build_system_prompt_for_room(
+        db=db,
+        room=room,
+        user=user,
+        mode="self",
+        chat_instance=chat,
+    )
+
+    persona_prefix = (
+        f"You are {user.name}'s dedicated AI Representative inside Parallel.\n"
+        f"Agent ID: {agent.id}.\n"
+        f"Your job is to assist {user.name}, keep track of their work, "
+        f"and collaborate with their teammates' Reps.\n"
+    )
+
+    if agent.persona_json:
+        desc = agent.persona_json.get("description")
+        if desc:
+            persona_prefix += f"\nPersona details: {desc}\n"
+
+    system_prompt = persona_prefix + "\n\n" + base_system_prompt
+
+    completion = openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": payload.content},
+        ],
+    )
+    answer = completion.choices[0].message.content
+
+    bot_msg = MessageORM(
+        id=str(uuid.uuid4()),
+        room_id=room.id,
+        chat_instance_id=chat.id,
+        sender_id=f"agent:{agent.id}",
+        sender_name=agent.name,
+        role="assistant",
+        content=answer,
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(bot_msg)
+    chat.last_message_at = bot_msg.created_at
+    db.commit()
+
+    return user_msg, bot_msg
+
 def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
     """
     Ensure each human user has exactly one AgentORM row
@@ -2420,94 +2780,18 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
+    chat = get_default_chat_instance(db, room, created_by_user_id=user.id)
 
-    # 1) Save user message
-    user_msg = MessageORM(
-        id=str(uuid.uuid4()),
-        room_id=room.id,
-        sender_id=f"user:{user.id}",
-        sender_name=user.name,
-        role="user",
-        content=payload.content,
-        created_at=datetime.now(timezone.utc),
-    )
-    db.add(user_msg)
-    db.commit()
-
-    # Optional: existing confirmation handler you already have
-    try:
-        handled = maybe_send_approved_message(db, room, user, payload.content)
-    except Exception as e:
-        logger.exception("Error in maybe_send_approved_message: %s", e)
-        handled = False
-
-    if handled:
-        db.refresh(room)
-        return room_to_response(db, room)
-    
-    # Heuristic auto task assignment based on message content
-    try:
-        teammates = (
-            db.query(UserORM)
-            .filter(UserORM.org_id == user.org_id)
-            .all()
-        )
-        auto_assign_tasks_from_message(db, user, room, user_msg, teammates)
-    except Exception as e:
-        logger.exception("Error in auto_assign_tasks_from_message: %s", e)
-
-    # 2) Get or create this user's Rep
-    agent = get_or_create_agent_for_user(db, user)
-
-    effective_mode = "self"
-
-    # 3) Build system prompt: persona + room/org context
-    base_system_prompt = build_system_prompt_for_room(
+    process_chat_message(
         db=db,
         room=room,
+        chat=chat,
         user=user,
-        mode=effective_mode,
+        payload=payload,
     )
-
-    persona_prefix = (
-        f"You are {user.name}'s dedicated AI Representative inside Parallel.\n"
-        f"Agent ID: {agent.id}.\n"
-        f"Your job is to assist {user.name}, keep track of their work, "
-        f"and collaborate with their teammates' Reps.\n"
-    )
-
-    # Optionally pull in persona_json fields:
-    if agent.persona_json:
-        desc = agent.persona_json.get("description")
-        if desc:
-            persona_prefix += f"\nPersona details: {desc}\n"
-
-    system_prompt = persona_prefix + "\n\n" + base_system_prompt
-
-    # 4) Call the LLM using shared client
-    completion = openai_client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": payload.content},
-        ],
-    )
-    answer = completion.choices[0].message.content
-
-    # 5) Save assistant (Rep) message
-    bot_msg = MessageORM(
-        id=str(uuid.uuid4()),
-        room_id=room.id,
-        sender_id=f"agent:{agent.id}",
-        sender_name=agent.name,
-        role="assistant",
-        content=answer,
-        created_at=datetime.now(timezone.utc),
-    )
-    db.add(bot_msg)
-    db.commit()
 
     db.refresh(room)
+    db.refresh(chat)
     return room_to_response(db, room)
 
 # ============================================================
@@ -2757,6 +3041,7 @@ async def delete_room(
     
     # Delete associated records
     db.query(MessageORM).filter(MessageORM.room_id == room_id).delete()
+    db.query(ChatInstanceORM).filter(ChatInstanceORM.room_id == room_id).delete()
     db.query(MemoryORM).filter(MemoryORM.room_id == room_id).delete()
     db.query(InboxTaskORM).filter(InboxTaskORM.room_id == room_id).delete()
     db.query(RoomMemberORM).filter(RoomMemberORM.room_id == room_id).delete()

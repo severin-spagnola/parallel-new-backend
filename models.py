@@ -120,9 +120,28 @@ class Room(Base):
     created_at = Column(DateTime, default=datetime.now(timezone.utc))
 
     org = relationship("Organization", back_populates="rooms")
+    chat_instances = relationship(
+        "ChatInstance",
+        back_populates="room",
+        cascade="all, delete-orphan",
+    )
     messages = relationship("Message", back_populates="room")
     memories = relationship("MemoryRecord", back_populates="room")
     members = relationship("RoomMember", back_populates="room", cascade="all, delete-orphan")
+
+
+class ChatInstance(Base):
+    __tablename__ = "chat_instances"
+
+    id = Column(String, primary_key=True, index=True)
+    room_id = Column(String, ForeignKey("rooms.id"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    created_by_user_id = Column(String, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.now(timezone.utc))
+    last_message_at = Column(DateTime, nullable=True)
+
+    room = relationship("Room", back_populates="chat_instances")
+    messages = relationship("Message", back_populates="chat_instance", cascade="all, delete-orphan")
 
 
 class ExternalAccount(Base):
@@ -223,6 +242,7 @@ class Message(Base):
 
     id = Column(String, primary_key=True, index=True)
     room_id = Column(String, ForeignKey("rooms.id"), nullable=False, index=True)
+    chat_instance_id = Column(String, ForeignKey("chat_instances.id"), nullable=False, index=True)
     sender_id = Column(String, nullable=False)
     sender_name = Column(String, nullable=False)
     role = Column(String, nullable=False)
@@ -230,6 +250,7 @@ class Message(Base):
     created_at = Column(DateTime, default=datetime.now(timezone.utc), index=True)
 
     room = relationship("Room", back_populates="messages")
+    chat_instance = relationship("ChatInstance", back_populates="messages")
 
 
 # ---------------------------
@@ -365,6 +386,12 @@ class CreateRoomRequest(BaseModel):
             "room_name": "roomName",  # accept both room_name and roomName
         }
 
+
+class CreateChatInstanceRequest(BaseModel):
+    name: str
+
+    class Config:
+        validate_by_name = True
 class MemoryQueryRequest(BaseModel):
     question: str
 
@@ -384,14 +411,29 @@ class CreateRoomResponse(BaseModel):
     room_name: str
     id: Optional[str] = None
     name: Optional[str] = None
+    default_chat_id: Optional[str] = None
 
 class MessageOut(BaseModel):
     id: str
+    chat_instance_id: Optional[str] = None
     sender_id: str
     sender_name: str
     role: str
     content: str
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChatInstanceOut(BaseModel):
+    id: str
+    room_id: str
+    name: str
+    created_by_user_id: Optional[str] = None
+    created_at: datetime
+    last_message_at: Optional[datetime] = None
+    message_count: Optional[int] = None
 
     class Config:
         from_attributes = True
