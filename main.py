@@ -152,6 +152,12 @@ class AskModeRequest(BaseModel):
     mode: Literal["self", "teammate", "team"] = "self"
     target_agent: Optional[str] = None
 
+
+class ChatAskRequest(BaseModel):
+    message: Optional[str] = None
+    content: Optional[str] = None
+    mode: Optional[str] = "self"
+
 class RoomResponse(BaseModel):
     room_id: str
     room_name: str
@@ -689,6 +695,13 @@ def require_chat_access(
         raise HTTPException(404, "Room not found for chat")
 
     ensure_room_access(db, user, room)
+    membership = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room.id, RoomMemberORM.user_id == user.id)
+        .first()
+    )
+    if not membership:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member of this room")
     return chat, room
 
 def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
@@ -1270,6 +1283,13 @@ def list_room_chats(room_id: str, request: Request, db: Session = Depends(get_db
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
+    membership = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room.id, RoomMemberORM.user_id == user.id)
+        .first()
+    )
+    if not membership:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member of this room")
 
     # Ensure there's at least one chat (General) available
     get_default_chat_instance(db, room, created_by_user_id=user.id)
@@ -1297,6 +1317,13 @@ def create_chat_instance(
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
+    membership = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == room.id, RoomMemberORM.user_id == user.id)
+        .first()
+    )
+    if not membership:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member of this room")
 
     name = (payload.name or "").strip()
     if not name:
@@ -1389,6 +1416,46 @@ def post_chat_message(
     chat, room = require_chat_access(db, user, chat_id)
 
     process_chat_message(db, room, chat, user, payload)
+    db.refresh(chat)
+
+    messages = (
+        db.query(MessageORM)
+        .filter(MessageORM.chat_instance_id == chat.id)
+        .order_by(MessageORM.created_at.asc())
+        .all()
+    )
+
+    return ChatMessagesResponse(
+        chat=to_chat_instance_out(db, chat),
+        messages=[to_message_out(m) for m in messages],
+    )
+
+
+@api_router.post("/chats/{chat_id}/ask", response_model=ChatMessagesResponse)
+def ask_in_chat(
+    chat_id: str,
+    payload: ChatAskRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """
+    Send a message to a specific chat instance. Chat-scoped variant of /rooms/{room_id}/ask.
+    """
+    user = require_current_user(request, db)
+    chat, room = require_chat_access(db, user, chat_id)
+
+    text = (payload.message or payload.content or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message content is required")
+
+    ask_payload = AskModeRequest(
+        user_id=user.id,
+        user_name=user.name,
+        content=text,
+        mode=payload.mode or "self",
+    )
+
+    process_chat_message(db, room, chat, user, ask_payload)
     db.refresh(chat)
 
     messages = (
