@@ -1305,7 +1305,7 @@ def list_room_chats(room_id: str, request: Request, db: Session = Depends(get_db
 
     chats = (
         db.query(ChatInstanceORM)
-        .filter(ChatInstanceORM.room_id == room.id)
+        .filter(ChatInstanceORM.room_id == room.id) # A
         .order_by(
             ChatInstanceORM.last_message_at.desc().nullslast(),
             ChatInstanceORM.created_at.desc(),
