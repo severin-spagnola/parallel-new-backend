@@ -665,12 +665,14 @@ def get_default_chat_instance(
 
 
 def to_chat_instance_out(db: Session, chat: ChatInstanceORM) -> ChatInstanceOut:
+    print("\n[CHAT OUT] Building ChatInstanceOut")
+    print(f"[CHAT OUT] ORM: {chat}")
     message_count = (
         db.query(MessageORM)
         .filter(MessageORM.chat_instance_id == chat.id)
         .count()
     )
-    return ChatInstanceOut(
+    result = ChatInstanceOut(
         id=chat.id,
         room_id=chat.room_id,
         name=chat.name,
@@ -679,6 +681,12 @@ def to_chat_instance_out(db: Session, chat: ChatInstanceORM) -> ChatInstanceOut:
         last_message_at=chat.last_message_at,
         message_count=message_count,
     )
+    print(f"[CHAT OUT] Pydantic: {result}")
+    try:
+        print(f"[CHAT OUT] Dict: {result.dict()}")
+    except Exception:
+        pass
+    return result
 
 
 def require_chat_access(
@@ -1280,6 +1288,7 @@ def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
 
 @api_router.get("/rooms/{room_id}/chats", response_model=List[ChatInstanceOut])
 def list_room_chats(room_id: str, request: Request, db: Session = Depends(get_db)):
+    print(f"\n[LIST CHATS] Room ID: {room_id}")
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
@@ -1304,7 +1313,14 @@ def list_room_chats(room_id: str, request: Request, db: Session = Depends(get_db
         .all()
     )
 
-    return [to_chat_instance_out(db, chat) for chat in chats]
+    chats = [to_chat_instance_out(db, chat) for chat in chats]
+    print(f"[LIST CHATS] Returning {len(chats)} chats")
+    for c in chats:
+        try:
+            print(f"  - {c.dict()}")
+        except Exception:
+            print(f"  - {c}")
+    return chats
 
 
 @api_router.post("/rooms/{room_id}/chats", response_model=ChatInstanceOut)
@@ -1314,19 +1330,37 @@ def create_chat_instance(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    print("\n" + "=" * 80)
+    print(f"[CREATE CHAT] Starting chat creation")
+    print(f"[CREATE CHAT] Room ID: {room_id}")
+    print(f"[CREATE CHAT] Payload: {payload}")
+    print(f"[CREATE CHAT] Payload name: '{payload.name}'")
+    print("=" * 80 + "\n")
+
     user = require_current_user(request, db)
+    print(f"[CREATE CHAT] User authenticated: {user.id} ({user.name})")
+
     room = db.get(RoomORM, room_id)
+    print(f"[CREATE CHAT] Room found: {room.id if room else 'None'}")
+
     room = ensure_room_access(db, user, room)
+    print(f"[CREATE CHAT] Room access verified")
     membership = (
         db.query(RoomMemberORM)
         .filter(RoomMemberORM.room_id == room.id, RoomMemberORM.user_id == user.id)
         .first()
     )
     if not membership:
+        print(f"[CREATE CHAT] Membership check: False")
+        print(f"[CREATE CHAT] ERROR: User not a member of room")
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member of this room")
+    else:
+        print(f"[CREATE CHAT] Membership check: True")
 
     name = (payload.name or "").strip()
+    print(f"[CREATE CHAT] Trimmed name: '{name}'")
     if not name:
+        print(f"[CREATE CHAT] ERROR: Empty chat name")
         raise HTTPException(status_code=400, detail="Chat name is required")
 
     existing = (
@@ -1337,11 +1371,16 @@ def create_chat_instance(
         )
         .first()
     )
+    print(f"[CREATE CHAT] Duplicate check: {existing is not None}")
     if existing:
+        print(f"[CREATE CHAT] ERROR: Duplicate chat name")
         raise HTTPException(status_code=400, detail="A chat with that name already exists in this room")
 
+    chat_id = str(uuid.uuid4())
+    print(f"[CREATE CHAT] Generated chat ID: {chat_id}")
+
     chat = ChatInstanceORM(
-        id=str(uuid.uuid4()),
+        id=chat_id,
         room_id=room.id,
         name=name,
         created_by_user_id=user.id,
@@ -1351,7 +1390,20 @@ def create_chat_instance(
     db.add(chat)
     db.commit()
     db.refresh(chat)
-    return to_chat_instance_out(db, chat)
+    print(f"[CREATE CHAT] Chat created in database")
+    print(f"[CREATE CHAT] Chat details: id={chat.id}, name={chat.name}, room_id={chat.room_id}")
+
+    result = to_chat_instance_out(db, chat)
+    print(f"[CREATE CHAT] Response object: {result}")
+    try:
+        print(f"[CREATE CHAT] Response dict: {result.dict()}")
+    except Exception:
+        pass
+    print("\n" + "=" * 80)
+    print(f"[CREATE CHAT] SUCCESS - Returning chat")
+    print("=" * 80 + "\n")
+
+    return result
 
 
 @api_router.delete("/chats/{chat_id}", status_code=204)
