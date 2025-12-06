@@ -664,6 +664,38 @@ def get_default_chat_instance(
     return chat
 
 
+def get_preferred_chat_instance(
+    db: Session,
+    room: RoomORM,
+    chat_id: Optional[str] = None,
+    created_by_user_id: Optional[str] = None,
+) -> ChatInstanceORM:
+    """
+    Choose which chat to surface for a room response:
+    - If chat_id provided, return that chat (404 if missing/room mismatch handled upstream).
+    - Else, the most recent chat by last_message_at (falls back to newest created).
+    - Else, create/return the General chat.
+    """
+    if chat_id:
+        chat = db.get(ChatInstanceORM, chat_id)
+        if chat and chat.room_id == room.id:
+            return chat
+
+    chat = (
+        db.query(ChatInstanceORM)
+        .filter(ChatInstanceORM.room_id == room.id)
+        .order_by(
+            ChatInstanceORM.last_message_at.desc().nullslast(),
+            ChatInstanceORM.created_at.desc(),
+        )
+        .first()
+    )
+    if chat:
+        return chat
+
+    return get_default_chat_instance(db, room, created_by_user_id)
+
+
 def to_chat_instance_out(db: Session, chat: ChatInstanceORM) -> ChatInstanceOut:
     print("\n[CHAT OUT] Building ChatInstanceOut")
     print(f"[CHAT OUT] ORM: {chat}")
@@ -712,8 +744,19 @@ def require_chat_access(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member of this room")
     return chat, room
 
-def room_to_response(db: Session, room: RoomORM) -> RoomResponse:
-    chat = get_default_chat_instance(db, room)
+def room_to_response(
+    db: Session,
+    room: RoomORM,
+    chat: Optional[ChatInstanceORM] = None,
+    chat_id: Optional[str] = None,
+    created_by_user_id: Optional[str] = None,
+) -> RoomResponse:
+    chat = chat or get_preferred_chat_instance(
+        db,
+        room,
+        chat_id=chat_id,
+        created_by_user_id=created_by_user_id,
+    )
 
     messages = []
     if chat:
@@ -1279,11 +1322,29 @@ def create_room(payload: CreateRoomRequest, request: Request, db: Session = Depe
     }
 
 @api_router.get("/rooms/{room_id}", response_model=RoomResponse)
-def get_room(room_id: str, request: Request, db: Session = Depends(get_db)):
+def get_room(
+    room_id: str,
+    request: Request,
+    chat_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
-    return room_to_response(db, room)
+
+    chat_obj = None
+    if chat_id:
+        chat_obj, _ = require_chat_access(db, user, chat_id)
+        if chat_obj.room_id != room.id:
+            raise HTTPException(status_code=404, detail="Chat not found in this room")
+
+    return room_to_response(
+        db,
+        room,
+        chat=chat_obj,
+        chat_id=chat_id,
+        created_by_user_id=user.id,
+    )
 
 
 @api_router.get("/rooms/{room_id}/chats", response_model=List[ChatInstanceOut])
@@ -2899,7 +2960,7 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
     user = require_current_user(request, db)
     room = db.get(RoomORM, room_id)
     room = ensure_room_access(db, user, room)
-    chat = get_default_chat_instance(db, room, created_by_user_id=user.id)
+    chat = get_preferred_chat_instance(db, room, created_by_user_id=user.id)
 
     process_chat_message(
         db=db,
@@ -2911,7 +2972,7 @@ def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = D
 
     db.refresh(room)
     db.refresh(chat)
-    return room_to_response(db, room)
+    return room_to_response(db, room, chat=chat)
 
 # ============================================================
 # Room logic
