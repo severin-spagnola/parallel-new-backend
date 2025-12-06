@@ -1682,14 +1682,11 @@ CANONICAL_ROOMS = {
 def get_team_activity(request: Request, db: Session = Depends(get_db)):
     """
     Return same-team members plus their last visible activity.
-
-    Short-term: we assume a single org per deployment, so we only
-    segment by role (team).
+    Now with AI-powered summarization for long messages.
     """
     user = require_user(request, db)
 
     if not user.role:
-        # No role set: show everyone
         teammates = db.query(UserORM).all()
     else:
         teammates = (
@@ -1711,11 +1708,29 @@ def get_team_activity(request: Request, db: Session = Depends(get_db)):
         if last_msg:
             msg, room = last_msg
             text = (msg.content or "").strip()
-            if len(text) > 80:
-                text = text[:77] + "..."
+            
+            # AI summarization for long messages
+            if len(text) > 50:
+                try:
+                    summary_response = client.chat.completions.create(
+                        model="gpt-4o-mini",
+                        messages=[{
+                            "role": "user",
+                            "content": f"Summarize this activity in under 10 words: {text}"
+                        }],
+                        max_tokens=20
+                    )
+                    message_preview = summary_response.choices[0].message.content.strip()
+                except Exception as e:
+                    # Fallback to truncation if API fails
+                    print(f"Summarization failed: {e}")
+                    message_preview = text[:77] + "..." if len(text) > 80 else text
+            else:
+                message_preview = text
+            
             last_activity = {
                 "room_name": room.name,
-                "message": text,
+                "message": message_preview,
                 "at": msg.created_at.isoformat(),
             }
         else:
