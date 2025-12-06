@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from jose import jwt, JWTError
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, event
 from authlib.integrations.starlette_client import OAuth
 from starlette.requests import Request as StarletteRequest
 
@@ -33,6 +33,7 @@ from models import (
     RoomMember as RoomMemberORM,
     ExternalAccount as ExternalAccountORM,
     DailyBrief as DailyBriefORM,
+    EventLog as EventLogORM,
     CreateUserRequest,
     AuthLoginRequest,
     InboxCreateRequest,
@@ -57,7 +58,6 @@ from models import (
     RoomMemberCreate,
     InboxTaskOut,
     InboxUpdateRequest,
-    DailyBrief as DailyBriefORM,
 )
 
 from openai import OpenAI
@@ -215,6 +215,52 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def summarize_event_detail(raw_detail: str) -> str:
+    """
+    Condense event detail to keep the activity feed scannable.
+    Uses OpenAI gpt-4o-mini; falls back to raw text on failure.
+    """
+    text = (raw_detail or "").strip()
+    if not text:
+        return ""
+
+    prompt = f"Summarize this activity in under 10 words: {text}"
+    client = openai_client
+    if not client:
+        return text
+
+    try:
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+            max_tokens=50,
+        )
+        summary = (resp.choices[0].message.content or "").strip()
+        if summary:
+            words = summary.split()
+            if len(words) > 10:
+                summary = " ".join(words[:10])
+            return summary
+    except Exception as e:
+        logger.exception("Failed to summarize event detail: %s", e)
+
+    # Fallback: return original text truncated to 10 words if no summary
+    words = text.split()
+    return " ".join(words[:10])
+
+
+@event.listens_for(EventLogORM, "before_insert")
+def _summarize_event_detail_before_insert(mapper, connection, target):
+    """
+    Ensure event log detail is summarized before persisting.
+    """
+    try:
+        target.detail = summarize_event_detail(getattr(target, "detail", ""))
+    except Exception as e:
+        logger.exception("Failed to summarize event log detail before insert: %s", e)
 
 from textwrap import dedent
 
@@ -1502,8 +1548,28 @@ def get_chat_messages(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    print(f"\n[GET MESSAGES] Chat ID: {chat_id}")
+
     user = require_current_user(request, db)
-    chat, room = require_chat_access(db, user, chat_id)
+    print(f"[GET MESSAGES] User: {user.id} ({user.name})")
+
+    chat = db.query(ChatInstanceORM).filter(ChatInstanceORM.id == chat_id).first()
+    if not chat:
+        print(f"[GET MESSAGES] ERROR: Chat not found")
+        raise HTTPException(status_code=404, detail="Chat not found")
+    print(f"[GET MESSAGES] Chat found: {chat.name} in room {chat.room_id}")
+
+    membership = (
+        db.query(RoomMemberORM)
+        .filter(RoomMemberORM.room_id == chat.room_id, RoomMemberORM.user_id == user.id)
+        .first()
+    )
+    if not membership:
+        print(f"[GET MESSAGES] ERROR: User not a member of room")
+        raise HTTPException(status_code=403, detail="Not a member of this room")
+    print(f"[GET MESSAGES] Access verified")
+
+    room = db.get(RoomORM, chat.room_id)
 
     messages = (
         db.query(MessageORM)
@@ -1511,6 +1577,11 @@ def get_chat_messages(
         .order_by(MessageORM.created_at.asc())
         .all()
     )
+
+    print(f"[GET MESSAGES] Found {len(messages)} messages")
+    for i, msg in enumerate(messages[:3]):
+        preview = (msg.content or "")[:50]
+        print(f"  [{i}] {msg.role}: {preview}...")
 
     return ChatMessagesResponse(
         chat=to_chat_instance_out(db, chat),
