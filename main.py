@@ -3058,6 +3058,52 @@ def get_or_create_agent_for_user(db: Session, user: UserORM) -> AgentORM:
     db.refresh(agent)
     return agent
 
+
+@api_router.get("/users/{user_id}/agent")
+def get_user_agent(
+    user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    perms = getattr(current_user, "permissions", {}) or {}
+    if current_user.id != user_id and not perms.get("backend"):
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    user = db.get(UserORM, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    agent = get_or_create_agent_for_user(db, user)
+    return {
+        "agent_id": agent.id,
+        "user_id": agent.user_id,
+        "name": agent.name,
+    }
+
+
+@api_router.get("/agents/{agent_id}")
+def get_agent_by_id(
+    agent_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = require_user(request, db)
+    perms = getattr(current_user, "permissions", {}) or {}
+
+    agent = db.get(AgentORM, agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    if agent.user_id != current_user.id and not perms.get("backend"):
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    return {
+        "agent_id": agent.id,
+        "user_id": agent.user_id,
+        "name": agent.name,
+    }
+
 @api_router.post("/rooms/{room_id}/ask", response_model=RoomResponse)
 def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
