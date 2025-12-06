@@ -262,6 +262,49 @@ def _summarize_event_detail_before_insert(mapper, connection, target):
     except Exception as e:
         logger.exception("Failed to summarize event log detail before insert: %s", e)
 
+
+def create_notification_safe(
+    db: Session,
+    *,
+    user_id: str,
+    title: str,
+    message: str,
+    notif_type: str = "task",
+    task_id: Optional[str] = None,
+) -> Optional[NotificationORM]:
+    """
+    Safely create a notification, skipping invalid task references and rolling back on errors.
+    """
+    try:
+        task_ref = task_id
+        if task_ref:
+            exists = (
+                db.query(TaskORM.id)
+                .filter(TaskORM.id == task_ref)
+                .first()
+            )
+            if not exists:
+                logger.warning("Skipping notification: task %s not found", task_ref)
+                task_ref = None
+
+        notif = NotificationORM(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            type=notif_type or "task",
+            title=title,
+            message=message,
+            task_id=task_ref,
+            created_at=datetime.now(timezone.utc),
+            is_read=False,
+        )
+        db.add(notif)
+        db.flush()
+        return notif
+    except Exception as e:
+        logger.exception("Failed to create notification: %s", e)
+        db.rollback()
+        return None
+
 from textwrap import dedent
 
 MAX_CONTEXT_MESSAGES = 30  # last 30 messages per chat instance
@@ -654,7 +697,21 @@ def verify_password(plain: str, hashed: str) -> bool:
 def hash_password(password: str) -> str:
     return pwd_context.hash(password)
 
-def to_message_out(m: MessageORM) -> MessageOut:
+def to_message_out(m: MessageORM, db: Session) -> MessageOut:
+    user_id = m.user_id
+    sender = m.sender_id or ""
+    if not user_id and sender.startswith("user:"):
+        user_id = sender.replace("user:", "", 1)
+    elif not user_id and sender.startswith("agent:"):
+        agent_id = sender.replace("agent:", "", 1)
+        agent = (
+            db.query(AgentORM)
+            .filter(AgentORM.id == agent_id)
+            .first()
+        )
+        if agent:
+            user_id = agent.user_id
+
     return MessageOut(
         id=m.id,
         chat_instance_id=m.chat_instance_id,
@@ -663,6 +720,7 @@ def to_message_out(m: MessageORM) -> MessageOut:
         role=m.role,
         content=m.content,
         created_at=m.created_at,
+        user_id=user_id,
     )
 
 
@@ -823,7 +881,7 @@ def room_to_response(
         project_summary=room.project_summary or "",
         memory_summary=room.memory_summary or "",
         memory_count=memory_count,
-        messages=[to_message_out(m) for m in messages],
+        messages=[to_message_out(m, db) for m in messages],
     )
 
 # ============================================================
@@ -1509,6 +1567,7 @@ def create_chat_instance(
         sender_name="Parallel OS",
         role="assistant",
         content="Hey! How can I help you today?",
+        user_id=user.id,
         created_at=datetime.now(timezone.utc),
     )
     db.add(welcome_msg)
@@ -1602,7 +1661,7 @@ def get_chat_messages(
 
     return ChatMessagesResponse(
         chat=to_chat_instance_out(db, chat),
-        messages=[to_message_out(m) for m in messages],
+        messages=[to_message_out(m, db) for m in messages],
     )
 
 
@@ -1628,7 +1687,7 @@ def post_chat_message(
 
     return ChatMessagesResponse(
         chat=to_chat_instance_out(db, chat),
-        messages=[to_message_out(m) for m in messages],
+        messages=[to_message_out(m, db) for m in messages],
     )
 
 
@@ -1668,7 +1727,7 @@ def ask_in_chat(
 
     return ChatMessagesResponse(
         chat=to_chat_instance_out(db, chat),
-        messages=[to_message_out(m) for m in messages],
+        messages=[to_message_out(m, db) for m in messages],
     )
 
 CANONICAL_ROOMS = {
@@ -1993,17 +2052,16 @@ def list_notifications(user_id: str, request: Request, db: Session = Depends(get
 def create_notification(user_id: str, payload: NotificationCreate, request: Request, db: Session = Depends(get_db)):
     me = require_user(request, db)
 
-    notif = NotificationORM(
-        id=str(uuid.uuid4()),
+    notif = create_notification_safe(
+        db,
         user_id=user_id,
-        type=payload.type or "task",
+        notif_type=payload.type or "task",
         title=payload.title,
         message=payload.message or payload.title,
         task_id=payload.task_id,
-        created_at=datetime.now(timezone.utc),
-        is_read=False,
     )
-    db.add(notif)
+    if not notif:
+        raise HTTPException(status_code=400, detail="Failed to create notification")
     db.commit()
     db.refresh(notif)
     return notif
@@ -2465,17 +2523,14 @@ def create_task(payload: TaskIn, request: Request, db: Session = Depends(get_db)
     db.commit()
     db.refresh(task)
     # best effort notify assignee
-    notif = NotificationORM(
-        id=str(uuid.uuid4()),
+    notif = create_notification_safe(
+        db,
         user_id=payload.assignee_id,
-        type="task",
+        notif_type="task",
         title=f"New task from {me.name}",
         message=payload.title,
         task_id=task.id,
-        created_at=datetime.now(timezone.utc),
-        is_read=False,
     )
-    db.add(notif)
     db.commit()
     return task
 
@@ -2760,6 +2815,7 @@ def maybe_send_approved_message(
                 f"so I couldn’t send it automatically. Here’s the message again for you "
                 f"to copy and send manually:\n\n{message_text}"
             ),
+            user_id=user.id,
             created_at=datetime.now(timezone.utc),
         )
         db.add(bot_msg)
@@ -2768,16 +2824,13 @@ def maybe_send_approved_message(
         return bot_msg
 
     # Create notification with EXACT approved content
-    notif = NotificationORM(
-        id=str(uuid.uuid4()),
+    notif = create_notification_safe(
+        db,
         user_id=recipient.id,
-        type="message",
+        notif_type="message",
         title=f"Message from {user.name}",
         message=message_text,
-        created_at=datetime.now(timezone.utc),
-        is_read=False,
     )
-    db.add(notif)
 
     # Deterministic assistant reply – no LLM call
     bot_msg = MessageORM(
@@ -2788,6 +2841,7 @@ def maybe_send_approved_message(
         sender_name="Coordinator",
         role="assistant",
         content=f'Okay, I sent this message to {recipient.name}:\n\n"{message_text}"',
+        user_id=user.id,
         created_at=datetime.now(timezone.utc),
     )
     db.add(bot_msg)
@@ -2841,7 +2895,7 @@ def auto_assign_tasks_from_message(
                 type="task",
                 title="New reminder",
                 message=task_content,
-                task_id=task.id,
+                task_id=None,
                 created_at=now,
                 is_read=False,
             )
@@ -2885,7 +2939,7 @@ def auto_assign_tasks_from_message(
             type="task",
             title=f"New task from {sender_label}",
             message=body,
-            task_id=task.id,
+            task_id=None,
             created_at=now,
             is_read=False,
         )
@@ -2924,7 +2978,7 @@ def auto_assign_tasks_from_message(
             type="task",
             title=f"New task from {sender.name or sender.email}",
             message=content,
-            task_id=task.id,
+            task_id=None,
             created_at=now,
             is_read=False,
         )
@@ -2955,6 +3009,7 @@ def process_chat_message(
         sender_name=user.name,
         role="user",
         content=payload.content,
+        user_id=user.id,
         created_at=datetime.now(timezone.utc),
     )
     db.add(user_msg)
@@ -3023,6 +3078,7 @@ def process_chat_message(
         sender_name=agent.name,
         role="assistant",
         content=answer,
+        user_id=user.id,
         created_at=datetime.now(timezone.utc),
     )
     db.add(bot_msg)

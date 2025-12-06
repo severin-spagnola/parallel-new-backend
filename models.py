@@ -247,6 +247,7 @@ class Message(Base):
     sender_name = Column(String, nullable=False)
     role = Column(String, nullable=False)
     content = Column(Text, nullable=False)
+    user_id = Column(String, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.now(timezone.utc), index=True)
 
     room = relationship("Room", back_populates="messages")
