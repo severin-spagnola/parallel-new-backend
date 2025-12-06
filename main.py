@@ -1500,6 +1500,23 @@ def create_chat_instance(
     print(f"[CREATE CHAT] Chat created in database")
     print(f"[CREATE CHAT] Chat details: id={chat.id}, name={chat.name}, room_id={chat.room_id}")
 
+    # Create welcome message
+    welcome_msg = MessageORM(
+        id=str(uuid.uuid4()),
+        chat_instance_id=chat.id,
+        room_id=room_id,
+        sender_id="system",
+        sender_name="Parallel OS",
+        role="assistant",
+        content="Hey! How can I help you today?",
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(welcome_msg)
+    chat.last_message_at = welcome_msg.created_at
+    db.commit()
+    db.refresh(chat)
+    print(f"[CREATE CHAT] Welcome message created with id={welcome_msg.id}")
+
     result = to_chat_instance_out(db, chat)
     print(f"[CREATE CHAT] Response object: {result}")
     try:
