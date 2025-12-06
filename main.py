@@ -386,6 +386,66 @@ def build_system_context(
     return ctx
 
 
+def build_team_activity_context(
+    db: Session,
+    room: RoomORM,
+    current_user: UserORM,
+    max_messages: int = 50,
+) -> str:
+    """
+    Provide a light-weight view of recent teammate activity in this room.
+    Uses the most recent message per teammate (excluding the current user)
+    across all chats in the room.
+    """
+    recent_messages = (
+        db.query(MessageORM)
+        .join(ChatInstanceORM, ChatInstanceORM.id == MessageORM.chat_instance_id)
+        .filter(
+            ChatInstanceORM.room_id == room.id,
+            MessageORM.role == "user",
+            MessageORM.sender_id.like("user:%"),
+        )
+        .order_by(MessageORM.created_at.desc())
+        .limit(max_messages)
+        .all()
+    )
+
+    latest_by_user: dict[str, MessageORM] = {}
+    for msg in recent_messages:
+        sender = msg.sender_id or ""
+        if not sender.startswith("user:"):
+            continue
+        uid = sender.replace("user:", "", 1)
+        if uid == current_user.id:
+            continue
+        if uid not in latest_by_user:
+            latest_by_user[uid] = msg
+
+    if not latest_by_user:
+        return ""
+
+    user_map = {
+        u.id: u
+        for u in db.query(UserORM).filter(UserORM.id.in_(latest_by_user.keys())).all()
+    }
+
+    parts = ["Recent team activity (latest per teammate):"]
+    for uid, msg in sorted(
+        latest_by_user.items(),
+        key=lambda item: item[1].created_at or datetime.min,
+        reverse=True,
+    ):
+        user_obj = user_map.get(uid)
+        display_name = user_obj.name if user_obj and getattr(user_obj, "name", None) else uid
+        content = msg.content or ""
+        if len(content) > 120:
+            content = content[:117] + "..."
+        ts = msg.created_at.isoformat() if msg.created_at else ""
+        parts.append(f"- {display_name}: {content} ({ts})")
+
+    return "\n".join(parts)
+
+
 def upsert_external_account(
     db: Session,
     user_id: str,
@@ -590,11 +650,7 @@ def build_system_prompt_for_room(
     chat_instance: ChatInstanceORM | None = None,
 ) -> str:
     """
-    Stage-1: minimal, safe system prompt.
-
-    - No team activity summaries.
-    - No teammate visibility rules.
-    - Just room context + "you are this user's rep".
+    Stage-1: safe system prompt with room + team activity context.
     """
 
     effective_mode = mode or "self"
@@ -610,14 +666,17 @@ def build_system_prompt_for_room(
     # This MUST only include:
     # - this room's messages
     # - this room's project/memory summary (if any)
+    # - recent teammate activity inside this room
     base_ctx = build_system_context(db, room, chat_instance)
+    team_ctx = build_team_activity_context(db, room, user)
 
     system_header = """
 SYSTEM_VERSION_TAG: PARALLEL_V2_NO_TEAM_SUMMARY
 
 You are ONLY allowed to use information that appears in:
-- the room context and summaries provided below, and
-- the current user's messages.
+- the room context and summaries provided below,
+- the current user's messages, and
+- the recent teammate activity context provided below (for this room only).
 
 You DO NOT have access to:
 - any hidden teammate logs,
@@ -625,7 +684,7 @@ You DO NOT have access to:
 - or any messages from other rooms.
 
 If you are asked what a teammate did, said, or asked, and that is not
-explicitly visible in the room context, you MUST answer that you do not know.
+explicitly visible in the room or team activity context, you MUST answer that you do not know.
 Do NOT invent or guess teammate behavior or questions.
 
 You are the Parallel workspace assistant.
@@ -666,14 +725,11 @@ In this mode, your primary job is to answer the user's question helpfully
 and concisely, using the room context above when it is relevant.
 """.strip()
 
-    prompt = f"""{system_header}
-
-{base_ctx}
-
-{rep_block}
-
-{mode_block}
-""".strip()
+    parts = [system_header, base_ctx]
+    if team_ctx:
+        parts.append(team_ctx)
+    parts.extend([rep_block, mode_block])
+    prompt = "\n\n".join(parts).strip()
 
     logger.info(
         "=== final system prompt V2_NO_TEAM_SUMMARY for user_id=%s at %s ===",
