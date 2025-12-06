@@ -1827,7 +1827,7 @@ def get_team_activity(request: Request, db: Session = Depends(get_db)):
             # AI summarization for long messages
             if len(text) > 50:
                 try:
-                    summary_response = client.chat.completions.create(
+                    summary_response = openai_client.chat.completions.create(
                         model="gpt-4o-mini",
                         messages=[{
                             "role": "user",
