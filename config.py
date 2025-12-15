@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
-from typing import Literal
+from typing import Literal #A
 
 # Load .env from the same directory as this file
 load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
