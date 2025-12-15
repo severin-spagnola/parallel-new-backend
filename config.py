@@ -18,7 +18,7 @@ class Config:
     # Legacy support: PARALLEL_ENV (development/production)
     # New: DEPLOYMENT_MODE (cloud/self-hosted)
     PARALLEL_ENV: str = os.getenv("PARALLEL_ENV", "development")
-    MODE: DeploymentMode = os.getenv("DEPLOYMENT_MODE", "cloud")
+    MODE: DeploymentMode = os.getenv("DEPLOYMENT_MODE") or os.getenv("PARALLEL_ENV") or "development"
     
     # ============================================
     # DATABASE

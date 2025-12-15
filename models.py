@@ -248,6 +248,7 @@ class Message(Base):
     role = Column(String, nullable=False)
     content = Column(Text, nullable=False)
     user_id = Column(String, nullable=True, index=True)
+    embedding = Column(JSON, nullable=True)  # Vector embedding for semantic search
     created_at = Column(DateTime, default=datetime.now(timezone.utc), index=True)
 
     room = relationship("Room", back_populates="messages")
@@ -324,6 +325,7 @@ class Notification(Base):
     type = Column(String, default="task")
     title = Column(String, nullable=False)
     message = Column(Text, default="")
+    link = Column(String, nullable=True)
     task_id = Column(String, ForeignKey("tasks.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.now(timezone.utc))
     is_read = Column(Boolean, default=False)

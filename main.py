@@ -61,7 +61,7 @@ from models import (
 )
 
 from openai import OpenAI
-from config import config, OPENAI_MODEL, openai_client, COOKIE_SECURE
+from config import config, OPENAI_MODEL, openai_client
 from dotenv import load_dotenv
 from urllib.parse import urlencode
 from app.api import org_graph, org_stats, outbound, admin
@@ -93,7 +93,7 @@ origins = [
     "https://www.parallelos.ai",
 ]
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["bcrypt_sha256", "bcrypt"], deprecated="auto")
 
 # ---- auth config (unchanged) ----
 SECRET_KEY = os.getenv("SECRET_KEY")
@@ -103,8 +103,8 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 app.add_middleware(
     SessionMiddleware,
     secret_key=SECRET_KEY,   # same key you already use for JWTs
-    same_site="none",        # needed for cross-origin
-    https_only=True,         # OK in production, see note below for local dev
+    same_site=config.COOKIE_SAMESITE,
+    https_only=config.COOKIE_SECURE,
 )
 
 # ---- middleware ----
@@ -967,20 +967,20 @@ def set_auth_cookie(resp: JSONResponse, token: str) -> None:
         key="access_token",
         value=token,
         httponly=True,
-        secure=True,  # Changed: Always True in production
-        samesite="none",  # Keep as "none" for cross-origin
+        secure=config.COOKIE_SECURE,
+        samesite=config.COOKIE_SAMESITE,
         max_age=60 * 60 * 24 * 7,
         path="/",
-        domain=".parallelos.ai",  # NEW: Add this line!
+        domain=config.COOKIE_DOMAIN,
     )
 
 def clear_auth_cookie(resp: Response):
     resp.delete_cookie(
         key=AUTH_COOKIE_NAME,
         path="/",
-        domain=".parallelos.ai",  # NEW: Add this line!
-        samesite="none",
-        secure=True,
+        domain=config.COOKIE_DOMAIN,
+        samesite=config.COOKIE_SAMESITE,
+        secure=config.COOKIE_SECURE,
     )
 
 @api_router.post("/auth/register", response_model=UserOut)
@@ -1336,11 +1336,61 @@ def join_organization(
     if not code:
         raise HTTPException(status_code=400, detail="invite_code is required")
 
+    override_codes = {
+        c for c in [
+            config.INVITE_CODE,
+            os.getenv("INVITE_CODE_OVERRIDE"),
+            os.getenv("DEV_INVITE_CODE"),
+        ] if c
+    }
+
     org = (
         db.query(OrganizationORM)
         .filter(OrganizationORM.invite_code == code)
         .first()
     )
+
+    # If using a local/dev override code, create an org on the fly for the caller.
+    if not org and code in override_codes:
+        now = datetime.now(timezone.utc)
+        org = OrganizationORM(
+            id=str(uuid.uuid4()),
+            name=f"{current_user.name or current_user.email}'s Org",
+            invite_code=code,
+            owner_user_id=current_user.id,
+            created_at=now,
+        )
+        db.add(org)
+        db.flush()
+
+        team_room = RoomORM(
+            id=str(uuid.uuid4()),
+            org_id=org.id,
+            name="team",
+            project_summary="",
+            memory_summary="",
+            created_at=now,
+        )
+        db.add(team_room)
+        db.flush()
+
+        membership = RoomMemberORM(
+            id=str(uuid.uuid4()),
+            room_id=team_room.id,
+            user_id=current_user.id,
+            role_in_room="owner",
+        )
+        db.add(membership)
+
+        perms = (getattr(current_user, "permissions", None) or {}).copy()
+        perms.update({"frontend": True, "backend": True})
+        current_user.permissions = perms
+        current_user.org_id = org.id
+        db.add(current_user)
+        db.commit()
+        db.refresh(current_user)
+        return {"org_id": org.id, "org_name": org.name}
+
     if not org:
         raise HTTPException(status_code=404, detail="Invalid invite code")
 
@@ -3004,19 +3054,56 @@ def auto_assign_tasks_from_message(
         db.commit()
         return
 
-    verbs = ["tell", "let", "notify", "ask", "remind", "ping", "inform", "message", "send"]
-    if not any(v in text_lower for v in verbs):
-        return
+    # STRICTER: Only create tasks when there's a VERY explicit directive
+    # Format: "[verb] [name] to [action]" or "[name], [verb] [action]"
+    # Examples:
+    #   - "tell Sarah to review the PR"
+    #   - "remind John to update the docs"
+    #   - "Sarah, send me the report"
+    #
+    # NOT triggered by casual mentions like:
+    #   - "I talked to Sarah about this"
+    #   - "Can you help me with UX?"
+    #   - "Sarah mentioned this yesterday"
+
+    directive_verbs = ["tell", "remind", "ping", "ask"]  # Removed "let", "notify", "inform", "message", "send"
+
+    # Check for explicit directive patterns:
+    # Pattern 1: "[verb] [name] to [action]"
+    # Pattern 2: "[name], [verb]"
 
     created_any = False
     now = datetime.now(timezone.utc)
+
     for teammate in org_users:
         if teammate.id == sender.id:
             continue
         name = (teammate.name or "").lower()
-        if not name or name not in text_lower:
+        first_name = name.split()[0] if name else ""
+
+        if not first_name:
             continue
 
+        # Check for explicit directive patterns
+        found_directive = False
+
+        # Pattern: "tell Sarah to..." or "remind John to..."
+        for verb in directive_verbs:
+            pattern = rf'\b{verb}\s+{re.escape(first_name)}\s+to\s+'
+            if re.search(pattern, text_lower):
+                found_directive = True
+                break
+
+        # Pattern: "Sarah, please..." or "John, can you..."
+        if not found_directive:
+            pattern = rf'\b{re.escape(first_name)}\s*,\s*(please|can you|could you)'
+            if re.search(pattern, text_lower):
+                found_directive = True
+
+        if not found_directive:
+            continue
+
+        # Only create task if we found an explicit directive
         task = InboxTaskORM(
             id=str(uuid.uuid4()),
             user_id=teammate.id,
@@ -3046,6 +3133,112 @@ def auto_assign_tasks_from_message(
         db.commit()
 
 
+def detect_and_notify_similar_work(
+    db: Session,
+    current_user: UserORM,
+    current_message: str,
+    network_results: list,
+    current_room: RoomORM,
+) -> None:
+    """
+    PROACTIVE AGENT COLLABORATION: Automatically notify users when their work
+    is highly similar to what others are doing.
+
+    This creates notifications/tasks to encourage collaboration.
+    """
+    # Get threshold from environment (default 0.85)
+    HIGH_SIMILARITY_THRESHOLD = float(os.getenv("AGENT_NETWORK_NOTIFICATION_THRESHOLD", "0.85"))
+
+    print(f"\n   Notification threshold: {HIGH_SIMILARITY_THRESHOLD}")
+    print(f"   Checking {len(network_results)} network results...")
+
+    # Find highly similar work from other users
+    highly_similar = [
+        result for result in network_results
+        if result.get("similarity", 0) >= HIGH_SIMILARITY_THRESHOLD
+        and not result.get("is_agent")  # Only notify about real users, not agents
+    ]
+
+    print(f"   Found {len(highly_similar)} matches above threshold")
+
+    if not highly_similar:
+        print(f"   ❌ No matches qualify for notifications")
+        return
+
+    # Limit to top 3 most similar to avoid spam
+    top_similar = highly_similar[:3]
+
+    print(f"\n{'='*80}")
+    print(f"🎉 CREATING NOTIFICATIONS FOR {len(top_similar)} MATCHES!")
+    print(f"{'='*80}")
+
+    logger.info(
+        f"Proactive collaboration: Found {len(top_similar)} highly similar work items for user {current_user.id}"
+    )
+
+    for similar_work in top_similar:
+        print(f"\n   Processing match with similarity {similar_work.get('similarity', 0):.2f}...")
+        other_user_name = similar_work.get("sender_name")
+        other_room_name = similar_work.get("room_name")
+        similarity_score = similar_work.get("similarity", 0)
+        content_preview = similar_work.get("content", "")[:100]
+
+        # Create notification for current user
+        notification = NotificationORM(
+            id=str(uuid.uuid4()),
+            user_id=current_user.id,
+            type="collaboration_opportunity",
+            title=f"🤝 {other_user_name} is working on something similar",
+            message=f"In #{other_room_name}: \"{content_preview}...\" (Match: {similarity_score:.0%})",
+            link=f"/rooms/{similar_work.get('room_id')}",
+            created_at=datetime.now(timezone.utc),
+            is_read=False,
+        )
+        db.add(notification)
+
+        # Also create a task suggestion
+        task = InboxTaskORM(
+            id=str(uuid.uuid4()),
+            user_id=current_user.id,
+            content=f"Consider collaborating with {other_user_name}: They are working on similar topics in #{other_room_name}. You might want to coordinate to avoid duplicate work.",
+            status="pending",
+            priority="medium",
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(task)
+
+        # REVERSE NOTIFICATION: Also notify the other user about this similarity
+        # Find the other user
+        other_user_id = similar_work.get("sender_id", "").replace("user:", "")
+        if other_user_id:
+            other_user = db.get(UserORM, other_user_id)
+            if other_user:
+                reverse_notification = NotificationORM(
+                    id=str(uuid.uuid4()),
+                    user_id=other_user.id,
+                    type="collaboration_opportunity",
+                    title=f"🤝 {current_user.name} is working on something similar to you",
+                    message=f"In #{current_room.name}: \"{current_message[:100]}...\" (Match: {similarity_score:.0%})",
+                    link=f"/rooms/{current_room.id}",
+                    created_at=datetime.now(timezone.utc),
+                    is_read=False,
+                )
+                db.add(reverse_notification)
+
+                reverse_task = InboxTaskORM(
+                    id=str(uuid.uuid4()),
+                    user_id=other_user.id,
+                    content=f"Consider collaborating with {current_user.name}: They're working on similar topics in #{current_room.name}. You might want to coordinate.",
+                    status="pending",
+                    priority="medium",
+                    created_at=datetime.now(timezone.utc),
+                )
+                db.add(reverse_task)
+
+    db.commit()
+    logger.info(f"Created {len(top_similar)} proactive collaboration notifications")
+
+
 def process_chat_message(
     db: Session,
     room: RoomORM,
@@ -3057,6 +3250,7 @@ def process_chat_message(
     Save a user message to a chat instance and optionally create an assistant reply.
     Returns (user_message, assistant_message | None).
     """
+    # Save the user message first
     user_msg = MessageORM(
         id=str(uuid.uuid4()),
         room_id=room.id,
@@ -3071,6 +3265,47 @@ def process_chat_message(
     db.add(user_msg)
     chat.last_message_at = user_msg.created_at
     db.commit()
+
+    # Generate and update embedding immediately after save
+    from app.services.rag import generate_embedding
+
+    print(f"\n{'='*80}")
+    print(f"🔥 NEW MESSAGE FROM USER: {user.name}")
+    print(f"🔥 CONTENT: '{payload.content}'")
+    print(f"🔥 USER ID: {user.id}")
+    print(f"🔥 ORG ID: {user.org_id}")
+    print(f"{'='*80}\n")
+
+    try:
+        user_embedding = generate_embedding(payload.content)
+        logger.info(f"Generated embedding for user message (length: {len(user_embedding)})")
+        print(f"✅ Generated embedding: {len(user_embedding)} dimensions")
+
+        # Update the message with embedding (if column exists)
+        if hasattr(user_msg, 'embedding'):
+            user_msg.embedding = user_embedding
+            db.commit()
+            logger.info(f"Updated message with embedding: {user_msg.id}")
+            print(f"✅ Saved embedding to database for message {user_msg.id}")
+        else:
+            logger.warning("Message model doesn't have embedding column yet - run migration")
+            print(f"❌ WARNING: No embedding column!")
+    except Exception as e:
+        logger.error(f"Failed to generate/update embedding for user message: {e}")
+        print(f"❌ ERROR generating embedding: {e}")
+        # Continue without embedding - message still saved
+
+    # SIMPLE BRUTE FORCE SIMILARITY CHECK
+    print(f"\n{'*'*80}")
+    print(f"RUNNING SIMPLE BRUTE FORCE SIMILARITY CHECK")
+    print(f"{'*'*80}")
+    try:
+        from simple_similarity_check import simple_check_all_messages
+        simple_check_all_messages(db, user.id, payload.content, user.org_id)
+    except Exception as e:
+        print(f"Error in simple similarity check: {e}")
+        import traceback
+        traceback.print_exc()
 
     try:
         handled = maybe_send_approved_message(db, room, chat, user, payload.content)
@@ -3103,6 +3338,59 @@ def process_chat_message(
         chat_instance=chat,
     )
 
+    # AGENT NETWORK: Search for relevant work across the entire organization
+    from app.services.agent_network import search_agent_network, build_network_context_prompt
+
+    # Get thresholds from environment variables (with defaults)
+    search_threshold = float(os.getenv("AGENT_NETWORK_SEARCH_THRESHOLD", "0.65"))
+
+    print(f"\n🔍 SEARCHING AGENT NETWORK...")
+    print(f"   Threshold: {search_threshold}")
+    print(f"   Query: '{payload.content}'")
+    print(f"   Current user: {user.id} (will exclude self)")
+    print(f"   Org: {user.org_id}")
+
+    network_results = search_agent_network(
+        db=db,
+        query=payload.content,
+        current_user_id=user.id,
+        org_id=user.org_id,
+        limit=10,
+        similarity_threshold=search_threshold,
+        max_age_days=30,
+    )
+
+    print(f"\n🎯 NETWORK SEARCH RESULTS: {len(network_results)} found")
+    logger.info(f"Network search found {len(network_results)} results for user {user.id}")
+
+    if network_results:
+        print(f"\n{'='*80}")
+        print(f"📊 TOP MATCHES:")
+        for i, result in enumerate(network_results[:5]):
+            similarity = result.get('similarity', 0)
+            sender = result.get('sender_name')
+            room_name = result.get('room_name')
+            content_preview = result.get('content', '')[:60]
+
+            print(f"\n  Match #{i+1}:")
+            print(f"    Similarity: {similarity:.4f} ({similarity*100:.1f}%)")
+            print(f"    From: {sender} in #{room_name}")
+            print(f"    Content: \"{content_preview}...\"")
+
+            logger.info(
+                f"  Result {i+1}: similarity={similarity:.2f}, "
+                f"sender={sender}, room={room_name}"
+            )
+        print(f"{'='*80}\n")
+    else:
+        print(f"❌ NO MATCHES FOUND (threshold: {search_threshold})")
+        print(f"   This might mean:")
+        print(f"   - No other users have sent messages yet")
+        print(f"   - Messages don't have embeddings")
+        print(f"   - Similarity is below threshold")
+
+    network_context = build_network_context_prompt(network_results, max_items=8)
+
     persona_prefix = (
         f"You are {user.name}'s dedicated AI Representative inside Parallel.\n"
         f"Agent ID: {agent.id}.\n"
@@ -3115,16 +3403,67 @@ def process_chat_message(
         if desc:
             persona_prefix += f"\nPersona details: {desc}\n"
 
-    system_prompt = persona_prefix + "\n\n" + base_system_prompt
+    # Combine: persona + network context + room context
+    system_prompt = persona_prefix + "\n\n" + network_context + "\n\n" + base_system_prompt
 
-    completion = openai_client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": payload.content},
-        ],
-    )
-    answer = completion.choices[0].message.content
+    # Use Ollama for local/private AI responses
+    from app.services.llm import llm_service
+
+    try:
+        answer = llm_service.call_ollama_chat(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": payload.content},
+            ],
+            temperature=0.7,
+            max_tokens=2000,
+        )
+    except Exception as e:
+        logger.error(f"Ollama chat failed: {e}")
+        answer = f"Sorry, I'm having trouble connecting to my AI service. Please make sure Ollama is running. Error: {str(e)}"
+
+    # PROACTIVE COLLABORATION: Notify users of highly similar work
+    notification_threshold = float(os.getenv("AGENT_NETWORK_NOTIFICATION_THRESHOLD", "0.85"))
+    print(f"\n🔔 CHECKING FOR NOTIFICATIONS (threshold: {notification_threshold})...")
+
+    try:
+        detect_and_notify_similar_work(db, user, payload.content, network_results, room)
+        print(f"✅ Notification check complete")
+    except Exception as e:
+        logger.exception("Error in proactive collaboration detection: %s", e)
+        print(f"❌ Error in notification detection: {e}")
+
+    # PROACTIVE AGENT MESSAGING: Agents reach out to each other automatically
+    proactive_messages_sent = []
+    try:
+        from app.services.proactive_agents import check_for_collaboration_opportunities
+
+        # Get threshold from environment (default 0.80)
+        message_threshold = float(os.getenv("AGENT_NETWORK_MESSAGE_THRESHOLD", "0.80"))
+
+        sent_messages = check_for_collaboration_opportunities(
+            db=db,
+            user=user,
+            message_content=payload.content,
+            network_results=network_results,
+            current_room=room,
+            auto_message_threshold=message_threshold,
+        )
+
+        if sent_messages:
+            logger.info(f"Agent sent {len(sent_messages)} proactive collaboration messages")
+            proactive_messages_sent = sent_messages
+    except Exception as e:
+        logger.exception("Error in proactive agent messaging: %s", e)
+
+    # Append info about proactive messages to the agent's response
+    if proactive_messages_sent:
+        collaboration_note = "\n\n---\n💡 **Note:** I've also reached out to "
+        if len(proactive_messages_sent) == 1:
+            collaboration_note += "a colleague who's working on something very similar!"
+        else:
+            collaboration_note += f"{len(proactive_messages_sent)} colleagues who are working on similar topics!"
+        answer = answer + collaboration_note
 
     bot_msg = MessageORM(
         id=str(uuid.uuid4()),
@@ -3215,6 +3554,105 @@ def get_agent_by_id(
         "user_id": agent.user_id,
         "name": agent.name,
     }
+
+
+# ============================================================
+# Agent Network Endpoints - Cross-agent collaboration
+# ============================================================
+
+@api_router.post("/agent-network/search")
+def search_network(
+    payload: dict,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """
+    Search across all agents and users in the organization for relevant work.
+    This powers the collaborative agent network.
+    """
+    from app.services.agent_network import search_agent_network
+
+    user = require_user(request, db)
+    query = payload.get("query", "")
+    limit = payload.get("limit", 20)
+    similarity_threshold = payload.get("similarity_threshold", 0.65)
+    max_age_days = payload.get("max_age_days", 30)
+
+    if not query:
+        raise HTTPException(status_code=400, detail="Query is required")
+
+    results = search_agent_network(
+        db=db,
+        query=query,
+        current_user_id=user.id,
+        org_id=user.org_id,
+        limit=limit,
+        similarity_threshold=similarity_threshold,
+        max_age_days=max_age_days,
+    )
+
+    return {
+        "query": query,
+        "results": results,
+        "count": len(results),
+    }
+
+
+@api_router.get("/agent-network/insights")
+def get_network_insights(
+    request: Request,
+    db: Session = Depends(get_db),
+    time_window_hours: int = 24,
+):
+    """
+    Get high-level summary of recent activity across the agent network.
+    Useful for daily briefs or activity dashboards.
+    """
+    from app.services.agent_network import get_network_insights_summary
+
+    user = require_user(request, db)
+
+    insights = get_network_insights_summary(
+        db=db,
+        org_id=user.org_id,
+        time_window_hours=time_window_hours,
+    )
+
+    return insights
+
+
+@api_router.post("/agent-network/related-agents")
+def find_related_agents(
+    payload: dict,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """
+    Find other agents working on similar topics.
+    Enables agent-to-agent collaboration recommendations.
+    """
+    from app.services.agent_network import find_related_agents_working_on_similar_tasks
+
+    user = require_user(request, db)
+    query = payload.get("query", "")
+
+    if not query:
+        raise HTTPException(status_code=400, detail="Query is required")
+
+    related_agents = find_related_agents_working_on_similar_tasks(
+        db=db,
+        query=query,
+        org_id=user.org_id,
+        current_user_id=user.id,
+        limit=payload.get("limit", 5),
+    )
+
+    return {
+        "query": query,
+        "related_agents": related_agents,
+        "count": len(related_agents),
+    }
+
 
 @api_router.post("/rooms/{room_id}/ask", response_model=RoomResponse)
 def ask(room_id: str, payload: AskModeRequest, request: Request, db: Session = Depends(get_db)):

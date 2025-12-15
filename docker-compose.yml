@@ -5,6 +5,8 @@ services:
       POSTGRES_USER: parallel
       POSTGRES_PASSWORD: parallel
       POSTGRES_DB: parallel
+    ports:
+      - "5433:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
 
